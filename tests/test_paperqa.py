@@ -2684,7 +2684,9 @@ async def test_post_prompt(stub_data_dir: Path) -> None:
 @pytest.mark.parametrize(
     ("post_prompt", "post_text"),
     [
-        pytest.param("Summarize the answer.", "This is the summary.", id="plain-prompt"),
+        pytest.param(
+            "Summarize the answer.", "This is the summary.", id="plain-prompt"
+        ),
         pytest.param(
             "Question: {question}\nAnswer: {answer}\nRaw: {raw_answer}\nContext: {context}",
             "This is the summary.",
