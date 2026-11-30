@@ -5,6 +5,7 @@ requires = ["setuptools>=64", "setuptools_scm>=8"]
 [dependency-groups]
 dev = [
     "paper-qa-docling[dev]",
+    "paper-qa-intellicat[dev]",
     "paper-qa-nemotron[dev]",
     "paper-qa-pymupdf[dev]",
     "paper-qa-pypdf[dev]",
@@ -566,6 +567,7 @@ extend-exclude = [
 [tool.uv.sources]
 paper-qa = {workspace = true}
 paper-qa-docling = {workspace = true}
+paper-qa-intellicat = {workspace = true}
 paper-qa-nemotron = {workspace = true}
 paper-qa-pymupdf = {workspace = true}
 paper-qa-pypdf = {workspace = true}

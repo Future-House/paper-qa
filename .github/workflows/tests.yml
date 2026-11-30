@@ -82,6 +82,16 @@ jobs:
       - name: Clean up paper-qa-nemotron build # Work around https://github.com/hynek/build-and-inspect-python-package/issues/174
         if: matrix.python-version == '3.11'
         run: rm -r ${{ steps.build-paper-qa-nemotron.outputs.dist }}
+      - name: Check paper-qa-intellicat build
+        id: build-paper-qa-intellicat
+        if: matrix.python-version == '3.11'
+        uses: hynek/build-and-inspect-python-package@v2
+        with:
+          path: packages/paper-qa-intellicat
+          upload-name-suffix: -paper-qa-intellicat
+      - name: Clean up paper-qa-intellicat build # Work around https://github.com/hynek/build-and-inspect-python-package/issues/174
+        if: matrix.python-version == '3.11'
+        run: rm -r ${{ steps.build-paper-qa-intellicat.outputs.dist }}
       - name: Check paper-qa build
         id: build-paper-qa
         if: matrix.python-version == '3.11'

@@ -20,6 +20,7 @@ resolution-markers = [
 members = [
     "paper-qa",
     "paper-qa-docling",
+    "paper-qa-intellicat",
     "paper-qa-nemotron",
     "paper-qa-pymupdf",
     "paper-qa-pypdf",
@@ -3078,6 +3079,7 @@ zotero = [
 dev = [
     { name = "paper-qa", extra = ["dev"] },
     { name = "paper-qa-docling", extra = ["dev"] },
+    { name = "paper-qa-intellicat", extra = ["dev"] },
     { name = "paper-qa-nemotron", extra = ["dev"] },
     { name = "paper-qa-pymupdf", extra = ["dev"] },
     { name = "paper-qa-pypdf", extra = ["dev"] },
@@ -3149,6 +3151,7 @@ provides-extras = ["dev", "docling", "image", "ldp", "local", "nemotron", "offic
 dev = [
     { name = "paper-qa", extras = ["dev"], editable = "." },
     { name = "paper-qa-docling", extras = ["dev"], editable = "packages/paper-qa-docling" },
+    { name = "paper-qa-intellicat", extras = ["dev"], editable = "packages/paper-qa-intellicat" },
     { name = "paper-qa-nemotron", extras = ["dev"], editable = "packages/paper-qa-nemotron" },
     { name = "paper-qa-pymupdf", extras = ["dev"], editable = "packages/paper-qa-pymupdf" },
     { name = "paper-qa-pypdf", extras = ["dev"], editable = "packages/paper-qa-pypdf" },
@@ -3184,6 +3187,41 @@ requires-dist = [
     { name = "pytest-asyncio", marker = "extra == 'dev'" },
 ]
 provides-extras = ["dev"]
+
+[[package]]
+name = "paper-qa-intellicat"
+source = { editable = "packages/paper-qa-intellicat" }
+dependencies = [
+    { name = "httpx" },
+    { name = "paper-qa" },
+    { name = "pydantic" },
+]
+
+[package.optional-dependencies]
+dev = [
+    { name = "networkx" },
+    { name = "paper-qa" },
+    { name = "paper-qa-pypdf" },
+    { name = "pytest" },
+    { name = "pytest-asyncio" },
+]
+modularity = [
+    { name = "networkx" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "httpx" },
+    { name = "networkx", marker = "extra == 'dev'", specifier = ">=3" },
+    { name = "networkx", marker = "extra == 'modularity'", specifier = ">=3" },
+    { name = "paper-qa", editable = "." },
+    { name = "paper-qa", marker = "extra == 'dev'", editable = "." },
+    { name = "paper-qa-pypdf", marker = "extra == 'dev'", editable = "packages/paper-qa-pypdf" },
+    { name = "pydantic", specifier = ">=2" },
+    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
+    { name = "pytest-asyncio", marker = "extra == 'dev'" },
+]
+provides-extras = ["dev", "modularity"]
 
 [[package]]
 name = "paper-qa-nemotron"
