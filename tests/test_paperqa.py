@@ -2679,6 +2679,79 @@ async def test_post_prompt(stub_data_dir: Path) -> None:
     assert "up" in response.answer.lower()
 
 
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("post_prompt", "post_text"),
+    [
+        pytest.param(
+            "Summarize the answer.", "This is the summary.", id="plain-prompt"
+        ),
+        pytest.param(
+            "Question: {question}\nAnswer: {answer}\nRaw: {raw_answer}\nContext: {context}",
+            "This is the summary.",
+            id="session-fields",
+        ),
+        pytest.param("Summarize the answer.", None, id="no-post-text"),
+    ],
+)
+async def test_post_prompt_appends_reply_once(
+    post_prompt: str, post_text: str | None
+) -> None:
+    settings = Settings()
+    settings.prompts.post = post_prompt
+    answer_text = "This is the original answer."
+    answer_reasoning = "Reasoning for the original answer."
+    post_reasoning = "Reasoning for the summary." if post_text else None
+    doc = Doc(docname="test_doc", citation="Test Doc, 2025", dockey="test-doc")
+    session = PQASession(
+        question="What does the document say?",
+        contexts=[
+            Context(
+                text=Text(text="Synthetic evidence", name="excerpt", doc=doc),
+                context="Synthetic evidence",
+                score=8,
+            )
+        ],
+    )
+
+    with patch.object(
+        LLMModel,
+        "call_single",
+        side_effect=[
+            LLMResult(
+                model="gpt-4o-mini",
+                text=answer_text,
+                reasoning_content=answer_reasoning,
+            ),
+            LLMResult(
+                model="gpt-4o-mini", text=post_text, reasoning_content=post_reasoning
+            ),
+        ],
+    ) as call_single:
+        response = await Docs().aquery(
+            session, settings=settings, embedding_model=SparseEmbeddingModel()
+        )
+
+    assert [call.kwargs["name"] for call in call_single.await_args_list] == [
+        "answer",
+        "post",
+    ]
+    post_messages = call_single.await_args_list[1].kwargs["messages"]
+    assert post_messages[-1].content == post_prompt.format(
+        question=session.question,
+        answer=answer_text,
+        raw_answer=answer_text,
+        context=response.context,
+    )
+    expected = f"{answer_text}\n\n{post_text}" if post_text else answer_text
+    assert response.raw_answer == expected
+    assert response.answer == expected
+    assert response.answer_reasoning == (
+        post_reasoning if post_text else answer_reasoning
+    )
+
+
 @pytest.mark.asyncio
 async def test_external_doc_index(stub_data_dir: Path) -> None:
     docs = Docs()
