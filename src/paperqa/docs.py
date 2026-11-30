@@ -714,7 +714,7 @@ class Docs(BaseModel):  # noqa: PLW1641  # TODO: add __hash__
                 )
             if post.text:
                 answer_text = f"{answer_text}\n\n{post.text}"
-            answer_reasoning = post.reasoning_content
+                answer_reasoning = post.reasoning_content
             session.add_tokens(post)
 
         # now at end we modify, so we could have retried earlier

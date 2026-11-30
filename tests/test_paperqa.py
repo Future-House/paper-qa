@@ -2701,6 +2701,8 @@ async def test_post_prompt_appends_reply_once(
     settings = Settings()
     settings.prompts.post = post_prompt
     answer_text = "This is the original answer."
+    answer_reasoning = "Reasoning for the original answer."
+    post_reasoning = "Reasoning for the summary." if post_text else None
     doc = Doc(docname="test_doc", citation="Test Doc, 2025", dockey="test-doc")
     session = PQASession(
         question="What does the document say?",
@@ -2717,8 +2719,14 @@ async def test_post_prompt_appends_reply_once(
         LLMModel,
         "call_single",
         side_effect=[
-            LLMResult(model="gpt-4o-mini", text=answer_text),
-            LLMResult(model="gpt-4o-mini", text=post_text),
+            LLMResult(
+                model="gpt-4o-mini",
+                text=answer_text,
+                reasoning_content=answer_reasoning,
+            ),
+            LLMResult(
+                model="gpt-4o-mini", text=post_text, reasoning_content=post_reasoning
+            ),
         ],
     ) as call_single:
         response = await Docs().aquery(
@@ -2739,6 +2747,9 @@ async def test_post_prompt_appends_reply_once(
     expected = f"{answer_text}\n\n{post_text}" if post_text else answer_text
     assert response.raw_answer == expected
     assert response.answer == expected
+    assert response.answer_reasoning == (
+        post_reasoning if post_text else answer_reasoning
+    )
 
 
 @pytest.mark.asyncio
