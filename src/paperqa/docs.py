@@ -692,12 +692,19 @@ class Docs(BaseModel):  # noqa: PLW1641  # TODO: add __hash__
             )
 
         if prompt_config.post is not None:
+            post_fields = session.model_dump()
+            post_fields.update(
+                answer=answer_text,
+                raw_answer=answer_text,
+                answer_reasoning=answer_reasoning,
+                context=context_str,
+            )
             with set_llm_session_ids(session.id):
                 messages = [
                     Message(role="system", content=prompt_config.system),
                     Message(
                         role="user",
-                        content=prompt_config.post.format(question=session.question),
+                        content=prompt_config.post.format(**post_fields),
                     ),
                 ]
                 post = await llm_model.call_single(
@@ -705,10 +712,10 @@ class Docs(BaseModel):  # noqa: PLW1641  # TODO: add __hash__
                     callbacks=callbacks,
                     name="post",
                 )
-            answer_text = cast("str", post.text)
+            if post.text:
+                answer_text = f"{answer_text}\n\n{post.text}"
             answer_reasoning = post.reasoning_content
             session.add_tokens(post)
-            answer_text = f"{answer_text}\n\n{post.text}"
 
         # now at end we modify, so we could have retried earlier
         session.raw_answer = answer_text
