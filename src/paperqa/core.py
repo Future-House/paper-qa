@@ -115,7 +115,7 @@ def llm_parse_json(text: str) -> dict[str, JsonValue]:
     if "relevance_score" in data and not isinstance(data["relevance_score"], int):
         try:
             data["relevance_score"] = round(float(data["relevance_score"]))
-        except ValueError as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(
                 f"Failed to extract 'relevance_score' of {data['relevance_score']!r}"
                 " to an integer."

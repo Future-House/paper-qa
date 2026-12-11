@@ -3616,6 +3616,43 @@ async def test_timeout_resilience() -> None:
     assert not llm_results
 
 
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invalid_score",
+    [pytest.param("null", id="null"), pytest.param("1e309", id="overflow")],
+)
+async def test_evidence_retries_invalid_json_relevance_score(
+    invalid_score: str,
+) -> None:
+    doc = Doc(docname="test", dockey="test", citation="Test citation")
+    docs = Docs(
+        docs={doc.dockey: doc},
+        texts=[Text(text="Evidence text", name="test chunk", doc=doc)],
+    )
+    settings = Settings(answer={"evidence_retrieval": False})
+    with patch.object(
+        LiteLLMModel,
+        "call_single",
+        side_effect=[
+            LLMResult(
+                model="test",
+                text=f'{{"summary": "Evidence summary", "relevance_score": {invalid_score}}}',
+            ),
+            LLMResult(
+                model="test",
+                text='{"summary": "Evidence summary", "relevance_score": 8}',
+            ),
+        ],
+    ) as mock_call:
+        session = await docs.aget_evidence("What is the evidence?", settings=settings)
+
+    assert mock_call.await_count == 2
+    assert len(session.contexts) == 1
+    assert session.contexts[0].context == "Evidence summary"
+    assert session.contexts[0].score == 8
+
+
 TEST_STUB_LAMBDA = lambda: 1  # noqa: E731
 
 
