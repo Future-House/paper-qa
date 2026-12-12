@@ -16,6 +16,7 @@ from enum import StrEnum, auto
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import anyio
+import numpy as np
 from pydantic import BaseModel, JsonValue
 from rich.progress import (
     BarColumn,
@@ -42,6 +43,7 @@ from tenacity import (
 )
 
 from paperqa.docs import Docs
+from paperqa.llms import NumpyVectorStore
 from paperqa.settings import IndexSettings, get_settings
 from paperqa.types import VAR_MATCH_LOOKUP, DocDetails
 from paperqa.utils import ImpossibleParsingError, clean_possessives, hexdigest
@@ -60,16 +62,61 @@ class AsyncRetryError(Exception):
     """Flags a retry for another tenacity attempt."""
 
 
+def _load_index_files_mapping(
+    content: bytes,
+    file_index_path: anyio.Path,
+    *,
+    allow_unsafe_pickle: bool,
+) -> dict[str, str]:
+    """Decode compressed JSON (or opted-in legacy pickle) ``files.zip`` index map."""
+    decompressed = zlib.decompress(content)
+    try:
+        loaded = json.loads(decompressed.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        if not allow_unsafe_pickle:
+            raise ValueError(
+                f"Refusing to unpickle legacy index file {file_index_path} when"
+                " allow_unsafe_pickle=False. Rebuild the index or pass"
+                " allow_unsafe_pickle=True only for trusted indexes."
+            ) from exc
+        loaded = pickle.loads(decompressed)  # noqa: S301
+    if not isinstance(loaded, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in loaded.items()
+    ):
+        raise TypeError(f"Invalid index_files mapping in {file_index_path}.")
+    return loaded
+
+
+def _deserialize_docs_json(raw: dict[str, Any]) -> Docs:
+    """Reconstruct a ``Docs`` instance from its JSON-serialized dictionary."""
+    data = dict(raw)
+    ti_raw = data.pop("texts_index", None)
+    docs = Docs.model_validate(data)
+    if isinstance(ti_raw, dict):
+        texts_index = NumpyVectorStore(
+            mmr_lambda=ti_raw.get("mmr_lambda", 1.0),
+            texts_hashes=set(ti_raw.get("texts_hashes", ())),
+            texts=list(docs.texts),
+        )
+        if docs.texts and all(t.embedding is not None for t in docs.texts):
+            texts_index._embeddings_matrix = np.array([t.embedding for t in docs.texts])
+        docs.texts_index = texts_index
+    return docs
+
+
 class SearchDocumentStorage(StrEnum):
     """Method to serialize a document."""
 
     JSON_MODEL_DUMP = auto()  # utf-8 JSON dump
+    JSON_DOCS_COMPRESSED = auto()  # utf-8 JSON dump of Docs + zlib compression
     PICKLE_COMPRESSED = auto()  # pickle + zlib compression
     PICKLE_UNCOMPRESSED = auto()  # pickle
 
     def extension(self) -> str:
         if self == SearchDocumentStorage.JSON_MODEL_DUMP:
             return "json"
+        if self == SearchDocumentStorage.JSON_DOCS_COMPRESSED:
+            return "json.zlib"
         if self == SearchDocumentStorage.PICKLE_COMPRESSED:
             return "zip"
         return "pkl"
@@ -79,15 +126,30 @@ class SearchDocumentStorage(StrEnum):
             if isinstance(data, BaseModel):
                 return data.model_dump_json().encode("utf-8")
             raise ValueError("JSON_MODEL_DUMP requires a BaseModel object.")
+        if self == SearchDocumentStorage.JSON_DOCS_COMPRESSED:
+            if isinstance(data, BaseModel):
+                return zlib.compress(data.model_dump_json().encode("utf-8"))
+            raise ValueError("JSON_DOCS_COMPRESSED requires a BaseModel object.")
         if self == SearchDocumentStorage.PICKLE_COMPRESSED:
             return zlib.compress(pickle.dumps(data))
         return pickle.dumps(data)
 
     def read_from_string(
-        self, data: str | bytes
+        self, data: str | bytes, *, allow_unsafe_pickle: bool = False
     ) -> BaseModel | SupportsPickle | JsonValue:
         if self == SearchDocumentStorage.JSON_MODEL_DUMP:
             return json.loads(data)
+        if self == SearchDocumentStorage.JSON_DOCS_COMPRESSED:
+            raw_bytes = data.encode("utf-8") if isinstance(data, str) else data
+            return _deserialize_docs_json(
+                json.loads(zlib.decompress(raw_bytes).decode("utf-8"))
+            )
+        if not allow_unsafe_pickle:
+            raise ValueError(
+                "Refusing to deserialize pickled search index data when"
+                " allow_unsafe_pickle=False. Rebuild the index with JSON storage or"
+                " pass allow_unsafe_pickle=True only for trusted indexes."
+            )
         if self == SearchDocumentStorage.PICKLE_COMPRESSED:
             return pickle.loads(zlib.decompress(data))  # type: ignore[arg-type] # noqa: S301  # ty: ignore[invalid-argument-type]
         return pickle.loads(data)  # type: ignore[arg-type] # noqa: S301  # ty: ignore[invalid-argument-type]
@@ -120,7 +182,8 @@ class SearchIndex:
         fields: Sequence[str] | None = None,
         index_name: str = "pqa_index",
         index_directory: str | os.PathLike | None = None,
-        storage: SearchDocumentStorage = SearchDocumentStorage.PICKLE_COMPRESSED,
+        storage: SearchDocumentStorage = SearchDocumentStorage.JSON_DOCS_COMPRESSED,
+        allow_unsafe_pickle: bool = False,
     ):
         if fields is None:
             fields = self.REQUIRED_FIELDS
@@ -143,6 +206,7 @@ class SearchIndex:
         self._index_files: dict[str, str] = {}
         self.changed = False
         self.storage = storage
+        self.allow_unsafe_pickle = allow_unsafe_pickle
 
     @property
     async def index_directory(  # TODO: rename to index_root_directory
@@ -170,7 +234,7 @@ class SearchIndex:
 
     @property
     async def file_index_filename(self) -> anyio.Path:
-        """File containing a zlib-compressed pickle of the index_files."""
+        """File containing a zlib-compressed JSON mapping of the index_files."""
         return (await self.index_directory) / "files.zip"
 
     @property
@@ -240,20 +304,21 @@ class SearchIndex:
 
     @property
     async def index_files(self) -> dict[str, str]:
-        if not self._index_files:
-            file_index_path = await self.file_index_filename
-            if await file_index_path.exists():
-                async with await anyio.open_file(file_index_path, "rb") as f:
-                    content = await f.read()
-                    try:
-                        self._index_files = pickle.loads(  # noqa: S301
-                            zlib.decompress(content)
-                        )
-                    except Exception:
-                        logger.exception(
-                            f"Failed to load index file {file_index_path}."
-                        )
-                        raise
+        if self._index_files:
+            return self._index_files
+        file_index_path = await self.file_index_filename
+        if await file_index_path.exists():
+            async with await anyio.open_file(file_index_path, "rb") as f:
+                content = await f.read()
+                try:
+                    self._index_files = _load_index_files_mapping(
+                        content,
+                        file_index_path,
+                        allow_unsafe_pickle=self.allow_unsafe_pickle,
+                    )
+                except Exception:
+                    logger.exception(f"Failed to load index file {file_index_path}.")
+                    raise
         return self._index_files
 
     @staticmethod
@@ -375,7 +440,9 @@ class SearchIndex:
             raise
         file_index_path = await self.file_index_filename
         async with await anyio.open_file(file_index_path, "wb") as f:
-            await f.write(zlib.compress(pickle.dumps(await self.index_files)))
+            await f.write(
+                zlib.compress(json.dumps(await self.index_files).encode("utf-8"))
+            )
         self.changed = False
 
     async def get_saved_object(
@@ -388,9 +455,12 @@ class SearchIndex:
                 docs_index_dir / f"{filehash}.{self.storage.extension()}", "rb"
             ) as f:
                 content = await f.read()
+                obj = self.storage.read_from_string(
+                    content, allow_unsafe_pickle=self.allow_unsafe_pickle
+                )
                 if keep_filenames:
-                    return self.storage.read_from_string(content), file_location
-                return self.storage.read_from_string(content)
+                    return obj, file_location
+                return obj
         return None
 
     # Remove these characters, SEE: https://regex101.com/r/DoLMoa/3

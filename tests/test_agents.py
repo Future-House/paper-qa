@@ -4,6 +4,7 @@ import importlib
 import itertools
 import json
 import logging
+import pickle
 import re
 import shutil
 import tempfile
@@ -39,6 +40,7 @@ from paperqa.agents.main import FAKE_AGENT_TYPE, run_agent
 from paperqa.agents.models import AgentStatus, AnswerResponse
 from paperqa.agents.search import (
     FAILED_DOCUMENT_ADD_ID,
+    SearchDocumentStorage,
     get_directory_index,
     maybe_get_manifest,
 )
@@ -1092,3 +1094,88 @@ async def test_env_from_name(subtests: SubTests) -> None:
             docs=Docs(),
         )
         assert isinstance(env, PaperQAEnvironment)
+
+
+@pytest.mark.asyncio
+@pytest.mark.offline
+async def test_search_index_json_storage_and_rejects_unsafe_pickle(
+    tmp_path: Path,
+) -> None:
+    index = SearchIndex(index_name="safe_idx", index_directory=tmp_path)
+    assert index.storage == SearchDocumentStorage.JSON_DOCS_COMPRESSED
+    assert index.allow_unsafe_pickle is False
+
+    docs = Docs()
+    doc = DocDetails(
+        docname="Test2025",
+        citation="Test (2025)",
+        dockey="doc1",
+        title="Test Paper",
+        year=2025,
+    )
+    docs.docs["doc1"] = doc
+    docs.docnames.add("Test2025")
+    text = Text(
+        text="Materials property band gap 1.5 eV.",
+        name="Test2025 p1",
+        doc=doc,
+        embedding=[0.25, 0.75],
+    )
+    docs.texts.append(text)
+    await docs.texts_index.add_texts_and_embeddings([text])
+
+    await index.add_document(
+        {
+            "file_location": "paper.pdf",
+            "body": text.text,
+            "title": "Test Paper",
+            "year": "2025",
+        },
+        document=docs,
+    )
+    await index.save_index()
+
+    # Verify files.zip is valid compressed JSON, not pickle
+    file_index_bytes = await (await index.file_index_filename).read_bytes()
+    assert json.loads(zlib.decompress(file_index_bytes).decode("utf-8")) == {
+        "paper.pdf": index.filehash(text.text)
+    }
+
+    reloaded = SearchIndex(index_name="safe_idx", index_directory=tmp_path)
+    results = await reloaded.query("band gap")
+    assert len(results) == 1
+    assert results[0] == docs
+
+    # Poisoning files.zip or docs storage with pickle must fail without executing __reduce__
+    marker = tmp_path / "pwned.txt"
+
+    class ExploitPayload:
+        def __reduce__(self):
+            return (Path.write_text, (marker, "pwned"))
+
+    poisoned_index = SearchIndex(index_name="poison_idx", index_directory=tmp_path)
+    file_index_path = await poisoned_index.file_index_filename
+    await file_index_path.write_bytes(zlib.compress(pickle.dumps(ExploitPayload())))
+    with pytest.raises(ValueError, match="allow_unsafe_pickle=False"):
+        _ = await poisoned_index.index_files
+    assert not marker.exists()
+
+    with pytest.raises(ValueError, match="allow_unsafe_pickle=False"):
+        SearchDocumentStorage.PICKLE_COMPRESSED.read_from_string(
+            zlib.compress(pickle.dumps(ExploitPayload()))
+        )
+    assert not marker.exists()
+
+    # Trusted legacy pickle loading remains explicitly opt-in
+    legacy_index = SearchIndex(
+        index_name="legacy_idx",
+        index_directory=tmp_path,
+        storage=SearchDocumentStorage.PICKLE_COMPRESSED,
+        allow_unsafe_pickle=True,
+    )
+    legacy_path = await legacy_index.file_index_filename
+    await legacy_path.write_bytes(zlib.compress(pickle.dumps({"a.pdf": "abc"})))
+    assert await legacy_index.index_files == {"a.pdf": "abc"}
+    assert SearchDocumentStorage.PICKLE_COMPRESSED.read_from_string(
+        zlib.compress(pickle.dumps({"k": "v"})), allow_unsafe_pickle=True
+    ) == {"k": "v"}
