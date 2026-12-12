@@ -1146,6 +1146,62 @@ async def test_search_index_json_storage_and_rejects_unsafe_pickle(
     assert len(results) == 1
     assert results[0] == docs
 
+    # Empty texts_index (as produced by Docs.aadd_texts before _build_texts_index)
+    # must stay empty after JSON reload so subsequent indexing does not duplicate chunks,
+    # and integer DocKeys must preserve their type rather than becoming strings.
+    empty_ti_docs = Docs()
+    int_doc = DocDetails(
+        docname="Int2025",
+        citation="Int (2025)",
+        dockey=42,
+        title="Integer Key Paper",
+        year=2025,
+    )
+    empty_ti_docs.docs[42] = int_doc
+    empty_ti_docs.docnames.add("Int2025")
+    empty_ti_text = Text(
+        text="Perovskite tolerance factor.",
+        name="Int2025 p1",
+        doc=int_doc,
+        embedding=[0.5, 0.5],
+    )
+    empty_ti_docs.texts.append(empty_ti_text)
+    await index.add_document(
+        {
+            "file_location": "int_key.pdf",
+            "body": empty_ti_text.text,
+            "title": "Integer Key Paper",
+            "year": "2025",
+        },
+        document=empty_ti_docs,
+    )
+    await index.save_index()
+    reloaded_int = await SearchIndex(
+        index_name="safe_idx", index_directory=tmp_path
+    ).get_saved_object("int_key.pdf")
+    assert reloaded_int == empty_ti_docs
+    assert 42 in reloaded_int.docs
+    assert reloaded_int.texts_index.texts == []
+
+    # Both 1 and "1" DocKeys (plus unsupported custom keys) must be handled cleanly
+    mixed_key_docs = Docs()
+    mixed_key_docs.docs[1] = DocDetails(docname="A", citation="A", dockey=1)
+    mixed_key_docs.docs["1"] = DocDetails(docname="B", citation="B", dockey="1")
+    encoded_mixed = SearchDocumentStorage.JSON_DOCS_COMPRESSED.write_to_string(
+        mixed_key_docs
+    )
+    decoded_mixed = SearchDocumentStorage.JSON_DOCS_COMPRESSED.read_from_string(
+        encoded_mixed
+    )
+    assert decoded_mixed == mixed_key_docs
+    assert 1 in decoded_mixed.docs
+    assert "1" in decoded_mixed.docs
+
+    bad_key_docs = Docs()
+    bad_key_docs.docs[1, 2] = DocDetails(docname="C", citation="C", dockey="c")
+    with pytest.raises(ValueError, match="Unsupported DocKey type"):
+        SearchDocumentStorage.JSON_DOCS_COMPRESSED.write_to_string(bad_key_docs)
+
     # Poisoning files.zip or docs storage with pickle must fail without executing __reduce__
     marker = tmp_path / "pwned.txt"
 
@@ -1165,6 +1221,25 @@ async def test_search_index_json_storage_and_rejects_unsafe_pickle(
             zlib.compress(pickle.dumps(ExploitPayload()))
         )
     assert not marker.exists()
+
+    # get_directory_index(build=False) refuses legacy pickled files.zip,
+    # while build=True clears and rebuilds it with JSON storage.
+    paper_dir = tmp_path / "papers"
+    paper_dir.mkdir()
+    rebuild_settings = Settings()
+    rebuild_settings.agent.index.paper_directory = paper_dir
+    rebuild_settings.agent.index.index_directory = tmp_path
+    rebuild_settings.agent.index.name = "legacy_rebuild_idx"
+    legacy_rebuild_index = SearchIndex(
+        index_name="legacy_rebuild_idx", index_directory=tmp_path
+    )
+    legacy_rebuild_path = await legacy_rebuild_index.file_index_filename
+    await legacy_rebuild_path.write_bytes(zlib.compress(pickle.dumps({"old.pdf": "1"})))
+    with pytest.raises(ValueError, match="allow_unsafe_pickle=False"):
+        await get_directory_index(settings=rebuild_settings, build=False)
+    rebuilt_index = await get_directory_index(settings=rebuild_settings, build=True)
+    assert await rebuilt_index.index_files == {}
+    assert not await legacy_rebuild_path.exists()
 
     # Trusted legacy pickle loading remains explicitly opt-in
     legacy_index = SearchIndex(

@@ -14,6 +14,7 @@ from collections import Counter
 from collections.abc import AsyncIterator, Callable, Sequence
 from enum import StrEnum, auto
 from typing import TYPE_CHECKING, Any, ClassVar, cast
+from uuid import UUID
 
 import anyio
 import numpy as np
@@ -45,7 +46,7 @@ from tenacity import (
 from paperqa.docs import Docs
 from paperqa.llms import NumpyVectorStore
 from paperqa.settings import IndexSettings, get_settings
-from paperqa.types import VAR_MATCH_LOOKUP, DocDetails
+from paperqa.types import VAR_MATCH_LOOKUP, DocDetails, Text
 from paperqa.utils import ImpossibleParsingError, clean_possessives, hexdigest
 
 from .models import SupportsPickle
@@ -62,6 +63,10 @@ class AsyncRetryError(Exception):
     """Flags a retry for another tenacity attempt."""
 
 
+class UnsafePickleError(ValueError):
+    """Raised when pickle deserialization is attempted without opt-in."""
+
+
 def _load_index_files_mapping(
     content: bytes,
     file_index_path: anyio.Path,
@@ -74,7 +79,7 @@ def _load_index_files_mapping(
         loaded = json.loads(decompressed.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         if not allow_unsafe_pickle:
-            raise ValueError(
+            raise UnsafePickleError(
                 f"Refusing to unpickle legacy index file {file_index_path} when"
                 " allow_unsafe_pickle=False. Rebuild the index or pass"
                 " allow_unsafe_pickle=True only for trusted indexes."
@@ -87,19 +92,85 @@ def _load_index_files_mapping(
     return loaded
 
 
+def _encode_doc_key(key: Any) -> tuple[str, str | int | bool]:
+    if isinstance(key, bool):
+        return ("bool", key)
+    if isinstance(key, int):
+        return ("int", key)
+    if isinstance(key, str):
+        return ("str", key)
+    if isinstance(key, UUID):
+        return ("uuid", str(key))
+    raise ValueError(
+        f"Unsupported DocKey type {type(key).__name__!r} for JSON_DOCS_COMPRESSED."
+    )
+
+
+def _decode_doc_key(tag: str, val: str | int | bool) -> Any:
+    if tag == "bool":
+        return bool(val)
+    if tag == "int":
+        return int(val)
+    if tag == "str":
+        return str(val)
+    if tag == "uuid":
+        return UUID(str(val))
+    raise ValueError(f"Unsupported serialized DocKey tag {tag!r}.")
+
+
+def _serialize_docs_json(docs: Docs) -> bytes:
+    """Serialize ``Docs`` to compressed UTF-8 JSON while preserving ``DocKey`` types."""
+    raw = docs.model_dump(mode="json")
+    if any(not isinstance(k, str) for k in docs.docs):
+        typed_docs = []
+        for k, v in docs.docs.items():
+            tag, encoded_key = _encode_doc_key(k)
+            typed_docs.append([tag, encoded_key, v.model_dump(mode="json")])
+        raw["docs"] = {}
+        raw["_typed_docs"] = typed_docs
+    if isinstance(docs.texts_index, NumpyVectorStore) and docs.texts_index.texts:
+        pos_by_id = {id(t): idx for idx, t in enumerate(docs.texts)}
+        raw["_texts_index_texts"] = [
+            pos_by_id[id(t)] if id(t) in pos_by_id else t.model_dump(mode="json")
+            for t in docs.texts_index.texts
+        ]
+    return zlib.compress(json.dumps(raw).encode("utf-8"))
+
+
 def _deserialize_docs_json(raw: dict[str, Any]) -> Docs:
     """Reconstruct a ``Docs`` instance from its JSON-serialized dictionary."""
     data = dict(raw)
     ti_raw = data.pop("texts_index", None)
+    typed_docs = data.pop("_typed_docs", None)
+    ti_texts_refs = data.pop("_texts_index_texts", None)
     docs = Docs.model_validate(data)
+    if isinstance(typed_docs, list):
+        restored_docs = {}
+        for entry in typed_docs:
+            tag, val, doc_dict = entry
+            parsed_doc = Docs.model_validate({"docs": {"_": doc_dict}}).docs["_"]
+            restored_docs[_decode_doc_key(tag, val)] = parsed_doc
+        docs.docs = restored_docs
     if isinstance(ti_raw, dict):
+        texts_hashes = set(ti_raw.get("texts_hashes", ()))
+        if isinstance(ti_texts_refs, list):
+            restored_texts = [
+                docs.texts[ref] if isinstance(ref, int) else Text.model_validate(ref)
+                for ref in ti_texts_refs
+            ]
+        elif texts_hashes:
+            restored_texts = [t for t in docs.texts if hash(t) in texts_hashes]
+        else:
+            restored_texts = []
         texts_index = NumpyVectorStore(
             mmr_lambda=ti_raw.get("mmr_lambda", 1.0),
-            texts_hashes=set(ti_raw.get("texts_hashes", ())),
-            texts=list(docs.texts),
+            texts_hashes=texts_hashes,
+            texts=list(restored_texts),
         )
-        if docs.texts and all(t.embedding is not None for t in docs.texts):
-            texts_index._embeddings_matrix = np.array([t.embedding for t in docs.texts])
+        if restored_texts and all(t.embedding is not None for t in restored_texts):
+            texts_index._embeddings_matrix = np.array(
+                [t.embedding for t in restored_texts]
+            )
         docs.texts_index = texts_index
     return docs
 
@@ -127,6 +198,8 @@ class SearchDocumentStorage(StrEnum):
                 return data.model_dump_json().encode("utf-8")
             raise ValueError("JSON_MODEL_DUMP requires a BaseModel object.")
         if self == SearchDocumentStorage.JSON_DOCS_COMPRESSED:
+            if isinstance(data, Docs):
+                return _serialize_docs_json(data)
             if isinstance(data, BaseModel):
                 return zlib.compress(data.model_dump_json().encode("utf-8"))
             raise ValueError("JSON_DOCS_COMPRESSED requires a BaseModel object.")
@@ -145,7 +218,7 @@ class SearchDocumentStorage(StrEnum):
                 json.loads(zlib.decompress(raw_bytes).decode("utf-8"))
             )
         if not allow_unsafe_pickle:
-            raise ValueError(
+            raise UnsafePickleError(
                 "Refusing to deserialize pickled search index data when"
                 " allow_unsafe_pickle=False. Rebuild the index with JSON storage or"
                 " pass allow_unsafe_pickle=True only for trusted indexes."
@@ -691,6 +764,35 @@ def _make_progress_bar_update(
     return contextlib.nullcontext(), None
 
 
+async def _load_or_reset_index_files(
+    search_index: SearchIndex, *, sync_with_paper_directory: bool
+) -> dict[str, str]:
+    """Load index files, resetting legacy pickled indexes when syncing."""
+    try:
+        return await search_index.index_files
+    except UnsafePickleError:
+        if not sync_with_paper_directory:
+            raise
+    logger.warning(
+        f"Legacy pickled index {search_index.index_name} cannot be loaded with"
+        " allow_unsafe_pickle=False; rebuilding index with JSON storage."
+    )
+    file_index_path = await search_index.file_index_filename
+    await file_index_path.unlink(missing_ok=True)
+    for directory in (
+        await search_index.index_filename,
+        await search_index.docs_index_directory,
+    ):
+        async for entry in directory.iterdir():
+            if await entry.is_file():
+                await entry.unlink()
+    search_index._index = None
+    search_index._searcher = None
+    search_index._writer = None
+    search_index._index_files = {}
+    return search_index._index_files
+
+
 async def get_directory_index(
     settings: MaybeSettings = None, build: bool = True
 ) -> SearchIndex:
@@ -740,7 +842,12 @@ async def get_directory_index(
             f" {search_index.index_name}, may take a few minutes."
         )
 
-    index_unique_file_paths: set[str] = set((await search_index.index_files).keys())
+    index_files = await _load_or_reset_index_files(
+        search_index,
+        sync_with_paper_directory=index_settings.sync_with_paper_directory,
+    )
+
+    index_unique_file_paths: set[str] = set(index_files.keys())
     if extra_index_files := (
         index_unique_file_paths - {str(f) for f in valid_papers_rel_file_paths}
     ):
