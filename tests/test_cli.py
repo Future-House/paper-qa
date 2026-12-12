@@ -8,7 +8,7 @@ import pytest
 from tenacity import Retrying, retry_if_exception_type, stop_after_attempt
 
 from paperqa import Docs
-from paperqa.agents import ask, build_index, main, search_query
+from paperqa.agents import ask, build_index, main, save_settings, search_query
 from paperqa.agents.models import AnswerResponse
 from paperqa.settings import Settings
 from paperqa.utils import pqa_directory
@@ -46,6 +46,22 @@ def test_can_modify_settings(capsys, stub_data_dir: Path) -> None:
     finally:
         sys.argv = old_argv
         os.unlink(pqa_directory("settings") / "unit_test.json")
+
+
+def test_settings_json_is_utf8(tmp_path: Path, monkeypatch) -> None:
+    # Settings files are UTF-8 whatever the machine locale (cp1252 on Windows)
+    monkeypatch.setenv("PQA_HOME", str(tmp_path))
+    settings = Settings(llm="my-model-foo")
+    settings.prompts.qa = "Réponds en français → 中文\n" + settings.prompts.qa
+
+    save_settings(settings, "non_ascii")
+    saved = pqa_directory("settings") / "non_ascii.json"
+    assert "Réponds en français → 中文" in saved.read_bytes().decode("utf-8")
+    assert Settings.from_name("non_ascii").prompts.qa == settings.prompts.qa
+
+    # A settings file written by hand in a UTF-8 editor
+    saved.write_bytes(saved.read_bytes().replace(b"my-model-foo", "modèle-ü".encode()))
+    assert Settings.from_name("non_ascii").llm == "modèle-ü"
 
 
 def test_cli_ask(agent_index_dir: Path, stub_data_dir: Path) -> None:

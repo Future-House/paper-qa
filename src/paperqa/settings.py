@@ -902,7 +902,7 @@ class Settings(BaseSettings):
             # json - validate to deserialize knowing the types
             # then dump it
             # going json.loads directly will not get types correct
-            tmp = Settings.model_validate_json(json_path.read_text())
+            tmp = Settings.model_validate_json(json_path.read_text(encoding="utf-8"))
             return Settings(
                 **(tmp.model_dump()),
                 _cli_settings_source=cli_source(args=True) if cli_source else None,
