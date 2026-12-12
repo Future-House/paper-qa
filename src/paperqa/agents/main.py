@@ -421,7 +421,7 @@ async def index_search(
         storage=(
             SearchDocumentStorage.JSON_MODEL_DUMP
             if index_name == "answers"
-            else SearchDocumentStorage.PICKLE_COMPRESSED
+            else SearchDocumentStorage.JSON_DOCS_COMPRESSED
         ),
         **index_kwargs,
     )
