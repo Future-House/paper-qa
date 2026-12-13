@@ -1,3 +1,4 @@
+import locale
 import os
 import sys
 import zlib
@@ -49,7 +50,23 @@ def test_can_modify_settings(capsys, stub_data_dir: Path) -> None:
 
 
 def test_settings_json_is_utf8(tmp_path: Path, monkeypatch) -> None:
-    # Settings files are UTF-8 whatever the machine locale (cp1252 on Windows)
+    # Settings files are UTF-8 whatever the machine locale (cp1252 on Windows).
+    # Simulate such a locale: reading or writing without an explicit encoding
+    # fails, so this also fails without the fix on a UTF-8 host.
+    real_read_text, real_write_text = Path.read_text, Path.write_text
+
+    def locale_read_text(self, *args, **kwargs):
+        if "encoding" not in kwargs:
+            raise UnicodeDecodeError("cp1252", b"\x81", 0, 1, "simulated locale")
+        return real_read_text(self, *args, **kwargs)
+
+    def locale_write_text(self, data, *args, **kwargs):
+        if "encoding" not in kwargs:
+            raise UnicodeEncodeError("cp1252", "→", 0, 1, "simulated locale")
+        return real_write_text(self, data, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", locale_read_text)
+    monkeypatch.setattr(Path, "write_text", locale_write_text)
     monkeypatch.setenv("PQA_HOME", str(tmp_path))
     settings = Settings(llm="my-model-foo")
     settings.prompts.qa = "Réponds en français → 中文\n" + settings.prompts.qa
@@ -62,6 +79,19 @@ def test_settings_json_is_utf8(tmp_path: Path, monkeypatch) -> None:
     # A settings file written by hand in a UTF-8 editor
     saved.write_bytes(saved.read_bytes().replace(b"my-model-foo", "modèle-ü".encode()))
     assert Settings.from_name("non_ascii").llm == "modèle-ü"
+
+
+def test_settings_json_from_older_locale_save_still_loads(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # Older versions saved settings in the locale encoding; those still load
+    monkeypatch.setenv("PQA_HOME", str(tmp_path))
+    monkeypatch.setattr(locale, "getpreferredencoding", lambda *_, **__: "cp1252")
+    saved = pqa_directory("settings") / "legacy.json"
+    saved.write_bytes(
+        Settings(llm="modèle").model_dump_json().encode("cp1252")
+    )  # 0xe8 is 'è' in cp1252, invalid UTF-8
+    assert Settings.from_name("legacy").llm == "modèle"
 
 
 def test_cli_ask(agent_index_dir: Path, stub_data_dir: Path) -> None:

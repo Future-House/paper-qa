@@ -1,5 +1,6 @@
 import asyncio
 import importlib.resources
+import locale
 import logging
 import os
 import pathlib
@@ -902,7 +903,15 @@ class Settings(BaseSettings):
             # json - validate to deserialize knowing the types
             # then dump it
             # going json.loads directly will not get types correct
-            tmp = Settings.model_validate_json(json_path.read_text(encoding="utf-8"))
+            # UTF-8 first; fall back to the locale for a file saved by an older
+            # version, which wrote settings in the locale encoding
+            try:
+                raw = json_path.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                raw = json_path.read_text(
+                    encoding=locale.getpreferredencoding(do_setlocale=False)
+                )
+            tmp = Settings.model_validate_json(raw)
             return Settings(
                 **(tmp.model_dump()),
                 _cli_settings_source=cli_source(args=True) if cli_source else None,
