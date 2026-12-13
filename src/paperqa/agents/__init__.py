@@ -162,7 +162,9 @@ def save_settings(settings: Settings, settings_path: str | os.PathLike) -> None:
 
     is_overwrite = os.path.exists(full_settings_path)
 
-    Path(full_settings_path).write_text(settings.model_dump_json(indent=2))
+    Path(full_settings_path).write_text(
+        settings.model_dump_json(indent=2), encoding="utf-8"
+    )
 
     if is_overwrite:
         logger.info(f"Settings overwritten to: {full_settings_path}")
