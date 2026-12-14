@@ -46,7 +46,7 @@ from tenacity import (
 from paperqa.docs import Docs
 from paperqa.llms import NumpyVectorStore
 from paperqa.settings import IndexSettings, get_settings
-from paperqa.types import VAR_MATCH_LOOKUP, DocDetails, Text
+from paperqa.types import VAR_MATCH_LOOKUP, Doc, DocDetails, Text
 from paperqa.utils import ImpossibleParsingError, clean_possessives, hexdigest
 
 from .models import SupportsPickle
@@ -92,21 +92,22 @@ def _load_index_files_mapping(
     return loaded
 
 
-def _encode_doc_key(key: Any) -> tuple[str, str | int | bool]:
+def _encode_doc_key(key: Any) -> list[str | int | bool]:
     if isinstance(key, bool):
-        return ("bool", key)
+        return ["bool", key]
     if isinstance(key, int):
-        return ("int", key)
+        return ["int", key]
     if isinstance(key, str):
-        return ("str", key)
+        return ["str", key]
     if isinstance(key, UUID):
-        return ("uuid", str(key))
+        return ["uuid", str(key)]
     raise ValueError(
         f"Unsupported DocKey type {type(key).__name__!r} for JSON_DOCS_COMPRESSED."
     )
 
 
-def _decode_doc_key(tag: str, val: str | int | bool) -> Any:
+def _decode_doc_key(encoded: Sequence[Any]) -> Any:
+    tag, val = encoded
     if tag == "bool":
         return bool(val)
     if tag == "int":
@@ -118,61 +119,132 @@ def _decode_doc_key(tag: str, val: str | int | bool) -> Any:
     raise ValueError(f"Unsupported serialized DocKey tag {tag!r}.")
 
 
+_DOCS_JSON_FIELDS = frozenset(
+    {
+        *Docs.model_fields,
+        "_pqa_storage_type",
+        "_typed_docs",
+        "_typed_deleted_dockeys",
+        "_typed_text_dockeys",
+        "_texts_index_texts",
+    }
+)
+
+
 def _serialize_docs_json(docs: Docs) -> bytes:
     """Serialize ``Docs`` to compressed UTF-8 JSON while preserving ``DocKey`` types."""
     raw = docs.model_dump(mode="json")
-    if any(not isinstance(k, str) for k in docs.docs):
+    raw["_pqa_storage_type"] = "Docs"
+    if any(
+        not isinstance(k, str)
+        or not isinstance(v.dockey, str)
+        or type(v) is Doc
+        for k, v in docs.docs.items()
+    ):
         typed_docs = []
         for k, v in docs.docs.items():
-            tag, encoded_key = _encode_doc_key(k)
-            typed_docs.append([tag, encoded_key, v.model_dump(mode="json")])
+            doc_cls_name = "DocDetails" if isinstance(v, DocDetails) else "Doc"
+            typed_docs.append(
+                [
+                    _encode_doc_key(k),
+                    _encode_doc_key(v.dockey),
+                    doc_cls_name,
+                    v.model_dump(mode="json"),
+                ]
+            )
         raw["docs"] = {}
         raw["_typed_docs"] = typed_docs
+    if any(not isinstance(k, str) for k in docs.deleted_dockeys):
+        raw["deleted_dockeys"] = []
+        raw["_typed_deleted_dockeys"] = [
+            _encode_doc_key(k) for k in docs.deleted_dockeys
+        ]
+    typed_text_dockeys = [
+        [idx, _encode_doc_key(t.doc.dockey)]
+        for idx, t in enumerate(docs.texts)
+        if not isinstance(t.doc.dockey, str)
+    ]
+    if typed_text_dockeys:
+        raw["_typed_text_dockeys"] = typed_text_dockeys
     if isinstance(docs.texts_index, NumpyVectorStore) and docs.texts_index.texts:
         pos_by_id = {id(t): idx for idx, t in enumerate(docs.texts)}
         raw["_texts_index_texts"] = [
-            pos_by_id[id(t)] if id(t) in pos_by_id else t.model_dump(mode="json")
+            pos_by_id[id(t)]
+            if id(t) in pos_by_id
+            else (
+                [t.model_dump(mode="json"), _encode_doc_key(t.doc.dockey)]
+                if isinstance(t, Text) and not isinstance(t.doc.dockey, str)
+                else t.model_dump(mode="json")
+            )
             for t in docs.texts_index.texts
         ]
     return zlib.compress(json.dumps(raw).encode("utf-8"))
 
 
+def _restore_texts_index(
+    docs: Docs, ti_raw: dict[str, Any], ti_texts_refs: Any
+) -> NumpyVectorStore:
+    texts_hashes = set(ti_raw.get("texts_hashes", ()))
+    if isinstance(ti_texts_refs, list):
+        restored_texts = []
+        for ref in ti_texts_refs:
+            if isinstance(ref, int):
+                restored_texts.append(docs.texts[ref])
+            elif isinstance(ref, list):
+                txt_obj = Text.model_validate(ref[0])
+                txt_obj.doc.dockey = _decode_doc_key(ref[1])
+                restored_texts.append(txt_obj)
+            else:
+                restored_texts.append(Text.model_validate(ref))
+    elif texts_hashes:
+        restored_texts = [t for t in docs.texts if hash(t) in texts_hashes]
+    else:
+        restored_texts = []
+    texts_index = NumpyVectorStore(
+        mmr_lambda=ti_raw.get("mmr_lambda", 1.0),
+        texts_hashes=texts_hashes,
+        texts=list(restored_texts),
+    )
+    if restored_texts and all(t.embedding is not None for t in restored_texts):
+        texts_index._embeddings_matrix = np.array(
+            [t.embedding for t in restored_texts]
+        )
+    return texts_index
+
+
 def _deserialize_docs_json(raw: dict[str, Any]) -> Docs:
     """Reconstruct a ``Docs`` instance from its JSON-serialized dictionary."""
     data = dict(raw)
+    data.pop("_pqa_storage_type", None)
     ti_raw = data.pop("texts_index", None)
     typed_docs = data.pop("_typed_docs", None)
+    typed_deleted = data.pop("_typed_deleted_dockeys", None)
+    typed_text_dockeys = data.pop("_typed_text_dockeys", None)
     ti_texts_refs = data.pop("_texts_index_texts", None)
     docs = Docs.model_validate(data)
     if isinstance(typed_docs, list):
-        restored_docs = {}
-        for entry in typed_docs:
-            tag, val, doc_dict = entry
-            parsed_doc = Docs.model_validate({"docs": {"_": doc_dict}}).docs["_"]
-            restored_docs[_decode_doc_key(tag, val)] = parsed_doc
+        restored_docs: dict[Any, Doc | DocDetails] = {}
+        for encoded_key, encoded_dockey, doc_cls_name, doc_dict in typed_docs:
+            doc_cls = DocDetails if doc_cls_name == "DocDetails" else Doc
+            parsed_doc = doc_cls.model_validate(doc_dict)
+            parsed_doc.dockey = _decode_doc_key(encoded_dockey)
+            restored_docs[_decode_doc_key(encoded_key)] = parsed_doc
         docs.docs = restored_docs
+    if isinstance(typed_deleted, list):
+        docs.deleted_dockeys = {_decode_doc_key(entry) for entry in typed_deleted}
+    if isinstance(typed_text_dockeys, list):
+        for idx, encoded_dockey in typed_text_dockeys:
+            docs.texts[idx].doc.dockey = _decode_doc_key(encoded_dockey)
     if isinstance(ti_raw, dict):
-        texts_hashes = set(ti_raw.get("texts_hashes", ()))
-        if isinstance(ti_texts_refs, list):
-            restored_texts = [
-                docs.texts[ref] if isinstance(ref, int) else Text.model_validate(ref)
-                for ref in ti_texts_refs
-            ]
-        elif texts_hashes:
-            restored_texts = [t for t in docs.texts if hash(t) in texts_hashes]
-        else:
-            restored_texts = []
-        texts_index = NumpyVectorStore(
-            mmr_lambda=ti_raw.get("mmr_lambda", 1.0),
-            texts_hashes=texts_hashes,
-            texts=list(restored_texts),
-        )
-        if restored_texts and all(t.embedding is not None for t in restored_texts):
-            texts_index._embeddings_matrix = np.array(
-                [t.embedding for t in restored_texts]
-            )
-        docs.texts_index = texts_index
+        docs.texts_index = _restore_texts_index(docs, ti_raw, ti_texts_refs)
     return docs
+
+
+_JSON_ALLOWLISTED_MODELS: dict[str, type[BaseModel]] = {
+    "DocDetails": DocDetails,
+    "Doc": Doc,
+    "Text": Text,
+}
 
 
 class SearchDocumentStorage(StrEnum):
@@ -201,6 +273,17 @@ class SearchDocumentStorage(StrEnum):
             if isinstance(data, Docs):
                 return _serialize_docs_json(data)
             if isinstance(data, BaseModel):
+                model_name = type(data).__name__
+                if model_name in _JSON_ALLOWLISTED_MODELS:
+                    raw = data.model_dump(mode="json")
+                    raw["_pqa_storage_type"] = model_name
+                    if isinstance(data, Doc) and not isinstance(data.dockey, str):
+                        raw["_typed_dockey"] = _encode_doc_key(data.dockey)
+                    elif isinstance(data, Text) and not isinstance(
+                        data.doc.dockey, str
+                    ):
+                        raw["_typed_dockey"] = _encode_doc_key(data.doc.dockey)
+                    return zlib.compress(json.dumps(raw).encode("utf-8"))
                 return zlib.compress(data.model_dump_json().encode("utf-8"))
             raise ValueError("JSON_DOCS_COMPRESSED requires a BaseModel object.")
         if self == SearchDocumentStorage.PICKLE_COMPRESSED:
@@ -214,9 +297,35 @@ class SearchDocumentStorage(StrEnum):
             return json.loads(data)
         if self == SearchDocumentStorage.JSON_DOCS_COMPRESSED:
             raw_bytes = data.encode("utf-8") if isinstance(data, str) else data
-            return _deserialize_docs_json(
-                json.loads(zlib.decompress(raw_bytes).decode("utf-8"))
-            )
+            payload = json.loads(zlib.decompress(raw_bytes).decode("utf-8"))
+            if isinstance(payload, dict):
+                storage_type = payload.get("_pqa_storage_type")
+                if storage_type == "Docs" or (
+                    storage_type is None
+                    and payload.keys() <= _DOCS_JSON_FIELDS
+                    and bool(
+                        payload.keys()
+                        & {"docs", "texts", "docnames", "texts_index", "_typed_docs"}
+                    )
+                ):
+                    return _deserialize_docs_json(payload)
+                if (
+                    isinstance(storage_type, str)
+                    and storage_type in _JSON_ALLOWLISTED_MODELS
+                ):
+                    model_data = dict(payload)
+                    model_data.pop("_pqa_storage_type", None)
+                    typed_dockey = model_data.pop("_typed_dockey", None)
+                    obj = _JSON_ALLOWLISTED_MODELS[storage_type].model_validate(
+                        model_data
+                    )
+                    if typed_dockey is not None:
+                        if isinstance(obj, Doc):
+                            obj.dockey = _decode_doc_key(typed_dockey)
+                        elif isinstance(obj, Text):
+                            obj.doc.dockey = _decode_doc_key(typed_dockey)
+                    return obj
+            return payload
         if not allow_unsafe_pickle:
             raise UnsafePickleError(
                 "Refusing to deserialize pickled search index data when"
@@ -490,9 +599,18 @@ class SearchIndex:
             docs_index_dir = await self.docs_index_directory
             # TODO: since the directory is part of the filehash these
             # are always missing. Unsure of how to get around this.
-            await (docs_index_dir / f"{filehash}.{self.storage.extension()}").unlink(
-                missing_ok=True
-            )
+            for storage_mode in dict.fromkeys(
+                (
+                    self.storage,
+                    SearchDocumentStorage.JSON_DOCS_COMPRESSED,
+                    SearchDocumentStorage.PICKLE_COMPRESSED,
+                    SearchDocumentStorage.PICKLE_UNCOMPRESSED,
+                    SearchDocumentStorage.JSON_MODEL_DUMP,
+                )
+            ):
+                await (
+                    docs_index_dir / f"{filehash}.{storage_mode.extension()}"
+                ).unlink(missing_ok=True)
 
             self.changed = True
 
@@ -524,11 +642,27 @@ class SearchIndex:
         filehash = (await self.index_files).get(file_location)
         if filehash:
             docs_index_dir = await self.docs_index_directory
-            async with await anyio.open_file(
-                docs_index_dir / f"{filehash}.{self.storage.extension()}", "rb"
-            ) as f:
+            doc_storage = self.storage
+            doc_path = docs_index_dir / f"{filehash}.{doc_storage.extension()}"
+            if not await doc_path.exists():
+                for fallback_storage in (
+                    SearchDocumentStorage.JSON_DOCS_COMPRESSED,
+                    SearchDocumentStorage.PICKLE_COMPRESSED,
+                    SearchDocumentStorage.PICKLE_UNCOMPRESSED,
+                    SearchDocumentStorage.JSON_MODEL_DUMP,
+                ):
+                    if fallback_storage == self.storage:
+                        continue
+                    candidate = (
+                        docs_index_dir / f"{filehash}.{fallback_storage.extension()}"
+                    )
+                    if await candidate.exists():
+                        doc_storage = fallback_storage
+                        doc_path = candidate
+                        break
+            async with await anyio.open_file(doc_path, "rb") as f:
                 content = await f.read()
-                obj = self.storage.read_from_string(
+                obj = doc_storage.read_from_string(
                     content, allow_unsafe_pickle=self.allow_unsafe_pickle
                 )
                 if keep_filenames:

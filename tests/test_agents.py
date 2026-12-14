@@ -25,6 +25,7 @@ from aviary.core import (
     ToolSelector,
 )
 from ldp.agent import SimpleAgent
+from pydantic import BaseModel
 from pytest_subtests import SubTests
 from tantivy import Index
 from tenacity import Retrying, retry_if_exception_type, stop_after_attempt
@@ -1179,8 +1180,10 @@ async def test_search_index_json_storage_and_rejects_unsafe_pickle(
     reloaded_int = await SearchIndex(
         index_name="safe_idx", index_directory=tmp_path
     ).get_saved_object("int_key.pdf")
+    assert isinstance(reloaded_int, Docs)
     assert reloaded_int == empty_ti_docs
     assert 42 in reloaded_int.docs
+    assert isinstance(reloaded_int.texts_index, type(empty_ti_docs.texts_index))
     assert reloaded_int.texts_index.texts == []
 
     # Both 1 and "1" DocKeys (plus unsupported custom keys) must be handled cleanly
@@ -1193,6 +1196,7 @@ async def test_search_index_json_storage_and_rejects_unsafe_pickle(
     decoded_mixed = SearchDocumentStorage.JSON_DOCS_COMPRESSED.read_from_string(
         encoded_mixed
     )
+    assert isinstance(decoded_mixed, Docs)
     assert decoded_mixed == mixed_key_docs
     assert 1 in decoded_mixed.docs
     assert "1" in decoded_mixed.docs
@@ -1201,6 +1205,47 @@ async def test_search_index_json_storage_and_rejects_unsafe_pickle(
     bad_key_docs.docs[1, 2] = DocDetails(docname="C", citation="C", dockey="c")
     with pytest.raises(ValueError, match="Unsupported DocKey type"):
         SearchDocumentStorage.JSON_DOCS_COMPRESSED.write_to_string(bad_key_docs)
+
+    # UUID DocKeys preserve type across dict keys, nested doc.dockey, texts, and deleted_dockeys
+    uid = uuid4()
+    del_uid = uuid4()
+    uuid_docs = Docs()
+    uuid_doc = Doc(docname="UUID2025", citation="UUID (2025)", dockey=uid)
+    assert uuid_doc.dockey == uid
+    uuid_docs.docs[uid] = uuid_doc
+    uuid_docs.docnames.add("UUID2025")
+    uuid_docs.deleted_dockeys.add(del_uid)
+    uuid_text = Text(text="Solid electrolyte.", name="UUID2025 p1", doc=uuid_doc)
+    uuid_docs.texts.append(uuid_text)
+    encoded_uuid = SearchDocumentStorage.JSON_DOCS_COMPRESSED.write_to_string(uuid_docs)
+    decoded_uuid = cast(
+        Docs, SearchDocumentStorage.JSON_DOCS_COMPRESSED.read_from_string(encoded_uuid)
+    )
+    assert decoded_uuid == uuid_docs
+    assert uid in decoded_uuid.docs
+    assert isinstance(decoded_uuid.docs[uid].dockey, type(uid))
+    assert decoded_uuid.texts[0].doc.dockey == uid
+    assert del_uid in decoded_uuid.deleted_dockeys
+    decoded_uuid.delete(dockey=uid)
+    assert uid in decoded_uuid.deleted_dockeys
+
+    # Non-Docs BaseModels serialize cleanly without invoking Docs validation
+    single_doc = SearchDocumentStorage.JSON_DOCS_COMPRESSED.read_from_string(
+        SearchDocumentStorage.JSON_DOCS_COMPRESSED.write_to_string(uuid_doc)
+    )
+    assert isinstance(single_doc, Doc)
+    assert single_doc.dockey == uid
+
+    class CustomRecord(BaseModel):
+        label: str
+        score: float
+
+    custom_payload = SearchDocumentStorage.JSON_DOCS_COMPRESSED.read_from_string(
+        SearchDocumentStorage.JSON_DOCS_COMPRESSED.write_to_string(
+            CustomRecord(label="gap", score=3.4)
+        )
+    )
+    assert custom_payload == {"label": "gap", "score": 3.4}
 
     # Poisoning files.zip or docs storage with pickle must fail without executing __reduce__
     marker = tmp_path / "pwned.txt"
@@ -1226,10 +1271,15 @@ async def test_search_index_json_storage_and_rejects_unsafe_pickle(
     # while build=True clears and rebuilds it with JSON storage.
     paper_dir = tmp_path / "papers"
     paper_dir.mkdir()
-    rebuild_settings = Settings()
-    rebuild_settings.agent.index.paper_directory = paper_dir
-    rebuild_settings.agent.index.index_directory = tmp_path
-    rebuild_settings.agent.index.name = "legacy_rebuild_idx"
+    rebuild_settings = Settings(
+        agent=AgentSettings(
+            index=IndexSettings(
+                paper_directory=paper_dir,
+                index_directory=tmp_path,
+                name="legacy_rebuild_idx",
+            )
+        )
+    )
     legacy_rebuild_index = SearchIndex(
         index_name="legacy_rebuild_idx", index_directory=tmp_path
     )
@@ -1241,16 +1291,54 @@ async def test_search_index_json_storage_and_rejects_unsafe_pickle(
     assert await rebuilt_index.index_files == {}
     assert not await legacy_rebuild_path.exists()
 
-    # Trusted legacy pickle loading remains explicitly opt-in
-    legacy_index = SearchIndex(
+    # Trusted legacy pickle loading reads both legacy files.zip and {hash}.zip docs,
+    # even alongside newly saved JSON_DOCS_COMPRESSED entries.
+    legacy_writer = SearchIndex(
         index_name="legacy_idx",
         index_directory=tmp_path,
         storage=SearchDocumentStorage.PICKLE_COMPRESSED,
         allow_unsafe_pickle=True,
     )
-    legacy_path = await legacy_index.file_index_filename
-    await legacy_path.write_bytes(zlib.compress(pickle.dumps({"a.pdf": "abc"})))
-    assert await legacy_index.index_files == {"a.pdf": "abc"}
-    assert SearchDocumentStorage.PICKLE_COMPRESSED.read_from_string(
-        zlib.compress(pickle.dumps({"k": "v"})), allow_unsafe_pickle=True
-    ) == {"k": "v"}
+    await legacy_writer.add_document(
+        {"file_location": "a.pdf", "body": text.text, "title": "Legacy", "year": "2024"},
+        document=docs,
+    )
+    await legacy_writer.save_index()
+    legacy_path = await legacy_writer.file_index_filename
+    await legacy_path.write_bytes(
+        zlib.compress(pickle.dumps({"a.pdf": legacy_writer.filehash(text.text)}))
+    )
+
+    blocked_reader = SearchIndex(index_name="legacy_idx", index_directory=tmp_path)
+    with pytest.raises(ValueError, match="allow_unsafe_pickle=False"):
+        await blocked_reader.index_files
+
+    legacy_reader = SearchIndex(
+        index_name="legacy_idx",
+        index_directory=tmp_path,
+        allow_unsafe_pickle=True,
+    )
+    assert await legacy_reader.get_saved_object("a.pdf") == docs
+    await legacy_reader.add_document(
+        {
+            "file_location": "b.pdf",
+            "body": empty_ti_text.text,
+            "title": "New JSON",
+            "year": "2025",
+        },
+        document=empty_ti_docs,
+    )
+    await legacy_reader.save_index()
+
+    mixed_reader = SearchIndex(
+        index_name="legacy_idx",
+        index_directory=tmp_path,
+        allow_unsafe_pickle=True,
+    )
+    assert await mixed_reader.get_saved_object("a.pdf") == docs
+    assert await mixed_reader.get_saved_object("b.pdf") == empty_ti_docs
+    # Without opt-in, a remaining .zip doc blob raises UnsafePickleError instead of FileNotFoundError
+    strict_reader = SearchIndex(index_name="legacy_idx", index_directory=tmp_path)
+    assert await strict_reader.get_saved_object("b.pdf") == empty_ti_docs
+    with pytest.raises(ValueError, match="allow_unsafe_pickle=False"):
+        await strict_reader.get_saved_object("a.pdf")
