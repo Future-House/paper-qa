@@ -1,6 +1,6 @@
 import pytest
 
-from paperqa.utils import citation_to_docname
+from paperqa.utils import citation_to_docname, parse_enrichment_irrelevance
 
 pytestmark = pytest.mark.offline
 
@@ -26,4 +26,36 @@ def test_citation_to_docname_non_text_fallback_is_deterministic() -> None:
     assert first.startswith("Doc"), (
         "Expected malformed citations to use the explicit final fallback format "
         "'Doc<hash8>' (for example, Docc7acc74a)."
+    )
+
+
+@pytest.mark.parametrize(
+    ("enrichment", "expected_irrelevant", "expected_text"),
+    [
+        ("RELEVANT: A bar chart.", False, "A bar chart."),
+        ("IRRELEVANT: A journal logo.", True, "A journal logo."),
+        ("**RELEVANT:** A bar chart.", False, "A bar chart."),
+        ("*IRRELEVANT:* A journal logo.", True, "A journal logo."),
+        ("**IRRELEVANT**: A journal logo.", True, "A journal logo."),
+        ("**RELEVANT**: A bar chart.", False, "A bar chart."),
+        ("Irrelevant: A journal logo.", True, "A journal logo."),
+        ("relevant: A bar chart.", False, "A bar chart."),
+        ("\n IRRELEVANT: A journal logo.", True, "A journal logo."),
+        ("  **IRRELEVANT:** A journal logo.", True, "A journal logo."),
+        ("IRRELEVANT : A journal logo.", True, "A journal logo."),
+        # No label: conservatively assume relevant and keep the text
+        ("A bar chart.", False, "A bar chart."),
+        (
+            "Relevantly, this chart shows growth.",
+            False,
+            "Relevantly, this chart shows growth.",
+        ),
+    ],
+)
+def test_parse_enrichment_irrelevance(
+    enrichment: str, expected_irrelevant: bool, expected_text: str
+) -> None:
+    assert parse_enrichment_irrelevance(enrichment) == (
+        expected_irrelevant,
+        expected_text,
     )

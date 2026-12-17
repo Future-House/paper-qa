@@ -674,18 +674,17 @@ def parse_enrichment_irrelevance(enrichment: str) -> tuple[bool, str]:
     Returns:
         Two-tuple of (is irrelevant, enrichment without the label).
     """
-    # Handle optional Markdown formatting (e.g. **RELEVANT:** or *IRRELEVANT:*)
-    normalized_start = enrichment.upper().lstrip("*").lstrip()
-    if normalized_start.startswith("IRRELEVANT:"):
-        label_match = re.match(r"^\**\s*IRRELEVANT:\**\s*", enrichment)
-        is_irrelevant: bool = True
-    elif normalized_start.startswith("RELEVANT:"):
-        label_match = re.match(r"^\**\s*RELEVANT:\**\s*", enrichment)
-        is_irrelevant = False
-    else:  # No explicit label matched, conservatively assume relevant
+    # Labels are matched case-insensitively and with optional Markdown emphasis
+    # (e.g. **RELEVANT:**, *IRRELEVANT:*, or **IRRELEVANT**:)
+    label_match = re.match(
+        r"\s*\**\s*(IRRELEVANT|RELEVANT)\s*\**\s*:\**\s*",
+        enrichment,
+        flags=re.IGNORECASE,
+    )
+    if not label_match:  # No explicit label matched, conservatively assume relevant
         return False, enrichment.strip()
-    no_label_enrichment = enrichment[label_match.end() :] if label_match else enrichment
-    return is_irrelevant, no_label_enrichment.strip()
+    is_irrelevant = label_match.group(1).upper() == "IRRELEVANT"
+    return is_irrelevant, enrichment[label_match.end() :].strip()
 
 
 def get_stable_str(fn: Callable, for_hash: bool = False) -> str:
