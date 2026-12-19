@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import contextlib
 import csv
 import json
@@ -14,8 +15,10 @@ from collections import Counter
 from collections.abc import AsyncIterator, Callable, Sequence
 from enum import StrEnum, auto
 from typing import TYPE_CHECKING, Any, ClassVar, cast
+from uuid import UUID
 
 import anyio
+import numpy as np
 from pydantic import BaseModel, JsonValue
 from rich.progress import (
     BarColumn,
@@ -29,6 +32,7 @@ from rich.progress import (
 from tantivy import (  # pylint: disable=no-name-in-module
     Document,
     Index,
+    Query,
     Schema,
     SchemaBuilder,
     Searcher,
@@ -42,8 +46,9 @@ from tenacity import (
 )
 
 from paperqa.docs import Docs
+from paperqa.llms import NumpyVectorStore
 from paperqa.settings import IndexSettings, get_settings
-from paperqa.types import VAR_MATCH_LOOKUP, DocDetails
+from paperqa.types import VAR_MATCH_LOOKUP, Doc, DocDetails, Text
 from paperqa.utils import ImpossibleParsingError, clean_possessives, hexdigest
 
 from .models import SupportsPickle
@@ -60,16 +65,310 @@ class AsyncRetryError(Exception):
     """Flags a retry for another tenacity attempt."""
 
 
+class UnsafePickleError(ValueError):
+    """Raised when pickle deserialization is attempted without opt-in."""
+
+
+def _load_index_files_mapping(
+    content: bytes,
+    file_index_path: anyio.Path,
+    *,
+    allow_unsafe_pickle: bool,
+) -> dict[str, str]:
+    """Decode compressed JSON (or opted-in legacy pickle) ``files.zip`` index map."""
+    decompressed = zlib.decompress(content)
+    try:
+        loaded = json.loads(decompressed.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        if not allow_unsafe_pickle:
+            raise UnsafePickleError(
+                f"Refusing to unpickle legacy index file {file_index_path} when"
+                " allow_unsafe_pickle=False. Rebuild the index or pass"
+                " allow_unsafe_pickle=True only for trusted indexes."
+            ) from exc
+        loaded = pickle.loads(decompressed)  # noqa: S301
+    if not isinstance(loaded, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in loaded.items()
+    ):
+        raise TypeError(f"Invalid index_files mapping in {file_index_path}.")
+    return loaded
+
+
+def _encode_media_info(val: Any) -> Any:
+    if isinstance(val, tuple):
+        return {
+            "__pqa_type__": "tuple",
+            "value": [_encode_media_info(item) for item in val],
+        }
+    if isinstance(val, (bytes, bytearray)):
+        return {
+            "__pqa_type__": "bytes",
+            "value": base64.b64encode(bytes(val)).decode("ascii"),
+        }
+    if isinstance(val, list):
+        return [_encode_media_info(item) for item in val]
+    if isinstance(val, dict):
+        return {k: _encode_media_info(v) for k, v in val.items()}
+    if isinstance(val, (str, int, float, bool)) or val is None:
+        return val
+    if isinstance(val, Sequence):
+        return {
+            "__pqa_type__": "tuple",
+            "value": [_encode_media_info(item) for item in val],
+        }
+    return val
+
+
+def _decode_media_info(val: Any) -> Any:
+    if isinstance(val, dict):
+        tag = val.get("__pqa_type__")
+        if tag == "tuple" and "value" in val:
+            return tuple(_decode_media_info(item) for item in val["value"])
+        if tag == "bytes" and "value" in val:
+            return base64.b64decode(val["value"])
+        return {k: _decode_media_info(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_decode_media_info(item) for item in val]
+    return val
+
+
+def _encode_doc_key(key: Any) -> list[str | int | bool]:
+    if isinstance(key, bool):
+        return ["bool", key]
+    if isinstance(key, int):
+        return ["int", key]
+    if isinstance(key, str):
+        return ["str", key]
+    if isinstance(key, UUID):
+        return ["uuid", str(key)]
+    raise ValueError(
+        f"Unsupported DocKey type {type(key).__name__!r} for JSON_DOCS_COMPRESSED."
+    )
+
+
+def _decode_doc_key(encoded: Sequence[Any]) -> Any:
+    tag, val = encoded
+    if tag == "bool":
+        return bool(val)
+    if tag == "int":
+        return int(val)
+    if tag == "str":
+        return str(val)
+    if tag == "uuid":
+        return UUID(str(val))
+    raise ValueError(f"Unsupported serialized DocKey tag {tag!r}.")
+
+
+_DOCS_JSON_FIELDS = frozenset(
+    {
+        *Docs.model_fields,
+        "_pqa_storage_type",
+        "_typed_docs",
+        "_typed_deleted_dockeys",
+        "_typed_text_dockeys",
+        "_texts_index_texts",
+    }
+)
+
+
+def _serialize_docs_json(docs: Docs) -> bytes:
+    """Serialize ``Docs`` to compressed UTF-8 JSON while preserving ``DocKey`` types."""
+    raw = docs.model_dump(mode="json")
+    raw["_pqa_storage_type"] = "Docs"
+    if any(
+        not isinstance(k, str) or not isinstance(v.dockey, str) or type(v) is Doc
+        for k, v in docs.docs.items()
+    ):
+        typed_docs = []
+        for k, v in docs.docs.items():
+            doc_cls_name = "DocDetails" if isinstance(v, DocDetails) else "Doc"
+            typed_docs.append(
+                [
+                    _encode_doc_key(k),
+                    _encode_doc_key(v.dockey),
+                    doc_cls_name,
+                    v.model_dump(mode="json"),
+                ]
+            )
+        raw["docs"] = {}
+        raw["_typed_docs"] = typed_docs
+    if any(not isinstance(k, str) for k in docs.deleted_dockeys):
+        raw["deleted_dockeys"] = []
+        raw["_typed_deleted_dockeys"] = [
+            _encode_doc_key(k) for k in docs.deleted_dockeys
+        ]
+    typed_text_dockeys = [
+        [idx, _encode_doc_key(t.doc.dockey)]
+        for idx, t in enumerate(docs.texts)
+        if not isinstance(t.doc.dockey, str)
+    ]
+    if typed_text_dockeys:
+        raw["_typed_text_dockeys"] = typed_text_dockeys
+    for idx, t in enumerate(docs.texts):
+        if isinstance(raw.get("texts"), list) and idx < len(raw["texts"]):
+            _encode_media_in_text_dict(t, raw["texts"][idx])
+    if isinstance(docs.texts_index, NumpyVectorStore) and docs.texts_index.texts:
+        pos_by_id = {id(t): idx for idx, t in enumerate(docs.texts)}
+        raw["_texts_index_texts"] = [
+            (pos_by_id[id(t)] if id(t) in pos_by_id else _serialize_detached_ti_text(t))
+            for t in docs.texts_index.texts
+        ]
+    return zlib.compress(json.dumps(raw).encode("utf-8"))
+
+
+def _encode_media_in_text_dict(text_obj: Any, text_raw: Any) -> None:
+    if not isinstance(text_obj, Text) or not text_obj.media:
+        return
+    if not isinstance(text_raw, dict):
+        return
+    raw_media = text_raw.get("media", ())
+    for m_idx, media_obj in enumerate(text_obj.media):
+        if m_idx < len(raw_media) and media_obj.info:
+            raw_media[m_idx]["info"] = _encode_media_info(media_obj.info)
+
+
+def _serialize_detached_ti_text(text_obj: Any) -> Any:
+    t_raw = text_obj.model_dump(mode="json")
+    _encode_media_in_text_dict(text_obj, t_raw)
+    if isinstance(text_obj, Text) and not isinstance(text_obj.doc.dockey, str):
+        return [t_raw, _encode_doc_key(text_obj.doc.dockey)]
+    return t_raw
+
+
+def _serialize_json_model_compressed(data: BaseModel) -> bytes:
+    model_name = type(data).__name__
+    if model_name not in _JSON_ALLOWLISTED_MODELS:
+        return zlib.compress(data.model_dump_json().encode("utf-8"))
+    raw = data.model_dump(mode="json")
+    raw["_pqa_storage_type"] = model_name
+    if isinstance(data, Doc) and not isinstance(data.dockey, str):
+        raw["_typed_dockey"] = _encode_doc_key(data.dockey)
+    elif isinstance(data, Text):
+        if not isinstance(data.doc.dockey, str):
+            raw["_typed_dockey"] = _encode_doc_key(data.doc.dockey)
+        _encode_media_in_text_dict(data, raw)
+    return zlib.compress(json.dumps(raw).encode("utf-8"))
+
+
+def _restore_media_info_in_text_dict(text_raw: Any) -> Any:
+    if isinstance(text_raw, dict) and isinstance(text_raw.get("media"), list):
+        decoded = dict(text_raw)
+        decoded["media"] = [
+            (
+                {**m, "info": _decode_media_info(m["info"])}
+                if isinstance(m, dict) and "info" in m
+                else m
+            )
+            for m in text_raw["media"]
+        ]
+        return decoded
+    return text_raw
+
+
+def _restore_docname(doc: Doc, doc_dict: Any) -> None:
+    if isinstance(doc_dict, dict) and isinstance(doc_dict.get("docname"), str):
+        doc.docname = doc_dict["docname"]
+
+
+def _restore_texts_index(
+    docs: Docs, ti_raw: dict[str, Any], ti_texts_refs: Any
+) -> NumpyVectorStore:
+    texts_hashes = set(ti_raw.get("texts_hashes", ()))
+    if isinstance(ti_texts_refs, list):
+        restored_texts = []
+        for ref in ti_texts_refs:
+            if isinstance(ref, int):
+                restored_texts.append(docs.texts[ref])
+            elif isinstance(ref, list):
+                t_raw = _restore_media_info_in_text_dict(ref[0])
+                txt_obj = Text.model_validate(t_raw)
+                _restore_docname(
+                    txt_obj.doc, t_raw.get("doc") if isinstance(t_raw, dict) else None
+                )
+                txt_obj.doc.dockey = _decode_doc_key(ref[1])
+                restored_texts.append(txt_obj)
+            else:
+                t_raw = _restore_media_info_in_text_dict(ref)
+                txt_obj = Text.model_validate(t_raw)
+                _restore_docname(
+                    txt_obj.doc, t_raw.get("doc") if isinstance(t_raw, dict) else None
+                )
+                restored_texts.append(txt_obj)
+    elif texts_hashes:
+        restored_texts = [t for t in docs.texts if hash(t) in texts_hashes]
+    else:
+        restored_texts = []
+    texts_index = NumpyVectorStore(
+        mmr_lambda=ti_raw.get("mmr_lambda", 1.0),
+        texts_hashes=texts_hashes,
+        texts=list(restored_texts),
+    )
+    if restored_texts and all(t.embedding is not None for t in restored_texts):
+        texts_index._embeddings_matrix = np.array([t.embedding for t in restored_texts])
+    return texts_index
+
+
+def _deserialize_docs_json(raw: dict[str, Any]) -> Docs:
+    """Reconstruct a ``Docs`` instance from its JSON-serialized dictionary."""
+    data = dict(raw)
+    data.pop("_pqa_storage_type", None)
+    ti_raw = data.pop("texts_index", None)
+    typed_docs = data.pop("_typed_docs", None)
+    typed_deleted = data.pop("_typed_deleted_dockeys", None)
+    typed_text_dockeys = data.pop("_typed_text_dockeys", None)
+    ti_texts_refs = data.pop("_texts_index_texts", None)
+    raw_texts = data.get("texts")
+    if isinstance(raw_texts, list):
+        data["texts"] = [_restore_media_info_in_text_dict(t) for t in raw_texts]
+    raw_docs = data.get("docs")
+    docs = Docs.model_validate(data)
+    if isinstance(raw_docs, dict):
+        for k, doc_dict in raw_docs.items():
+            if k in docs.docs:
+                _restore_docname(docs.docs[k], doc_dict)
+    if isinstance(typed_docs, list):
+        restored_docs: dict[Any, Doc | DocDetails] = {}
+        for encoded_key, encoded_dockey, doc_cls_name, doc_dict in typed_docs:
+            doc_cls = DocDetails if doc_cls_name == "DocDetails" else Doc
+            parsed_doc = doc_cls.model_validate(doc_dict)
+            _restore_docname(parsed_doc, doc_dict)
+            parsed_doc.dockey = _decode_doc_key(encoded_dockey)
+            restored_docs[_decode_doc_key(encoded_key)] = parsed_doc
+        docs.docs = restored_docs
+    if isinstance(typed_deleted, list):
+        docs.deleted_dockeys = {_decode_doc_key(entry) for entry in typed_deleted}
+    if isinstance(raw_texts, list):
+        for idx, t_raw in enumerate(raw_texts):
+            if idx < len(docs.texts) and isinstance(t_raw, dict):
+                _restore_docname(docs.texts[idx].doc, t_raw.get("doc"))
+    if isinstance(typed_text_dockeys, list):
+        for idx, encoded_dockey in typed_text_dockeys:
+            docs.texts[idx].doc.dockey = _decode_doc_key(encoded_dockey)
+    if isinstance(ti_raw, dict):
+        docs.texts_index = _restore_texts_index(docs, ti_raw, ti_texts_refs)
+    return docs
+
+
+_JSON_ALLOWLISTED_MODELS: dict[str, type[BaseModel]] = {
+    "DocDetails": DocDetails,
+    "Doc": Doc,
+    "Text": Text,
+}
+
+
 class SearchDocumentStorage(StrEnum):
     """Method to serialize a document."""
 
     JSON_MODEL_DUMP = auto()  # utf-8 JSON dump
+    JSON_DOCS_COMPRESSED = auto()  # utf-8 JSON dump of Docs + zlib compression
     PICKLE_COMPRESSED = auto()  # pickle + zlib compression
     PICKLE_UNCOMPRESSED = auto()  # pickle
 
     def extension(self) -> str:
         if self == SearchDocumentStorage.JSON_MODEL_DUMP:
             return "json"
+        if self == SearchDocumentStorage.JSON_DOCS_COMPRESSED:
+            return "json.zlib"
         if self == SearchDocumentStorage.PICKLE_COMPRESSED:
             return "zip"
         return "pkl"
@@ -79,15 +378,64 @@ class SearchDocumentStorage(StrEnum):
             if isinstance(data, BaseModel):
                 return data.model_dump_json().encode("utf-8")
             raise ValueError("JSON_MODEL_DUMP requires a BaseModel object.")
+        if self == SearchDocumentStorage.JSON_DOCS_COMPRESSED:
+            if isinstance(data, Docs):
+                return _serialize_docs_json(data)
+            if isinstance(data, BaseModel):
+                return _serialize_json_model_compressed(data)
+            raise ValueError("JSON_DOCS_COMPRESSED requires a BaseModel object.")
         if self == SearchDocumentStorage.PICKLE_COMPRESSED:
             return zlib.compress(pickle.dumps(data))
         return pickle.dumps(data)
 
     def read_from_string(
-        self, data: str | bytes
+        self, data: str | bytes, *, allow_unsafe_pickle: bool = False
     ) -> BaseModel | SupportsPickle | JsonValue:
         if self == SearchDocumentStorage.JSON_MODEL_DUMP:
             return json.loads(data)
+        if self == SearchDocumentStorage.JSON_DOCS_COMPRESSED:
+            raw_bytes = data.encode("utf-8") if isinstance(data, str) else data
+            payload = json.loads(zlib.decompress(raw_bytes).decode("utf-8"))
+            if isinstance(payload, dict):
+                storage_type = payload.get("_pqa_storage_type")
+                if storage_type == "Docs" or (
+                    storage_type is None
+                    and payload.keys() <= _DOCS_JSON_FIELDS
+                    and bool(
+                        payload.keys()
+                        & {"docs", "texts", "docnames", "texts_index", "_typed_docs"}
+                    )
+                ):
+                    return _deserialize_docs_json(payload)
+                if (
+                    isinstance(storage_type, str)
+                    and storage_type in _JSON_ALLOWLISTED_MODELS
+                ):
+                    model_data = dict(payload)
+                    model_data.pop("_pqa_storage_type", None)
+                    typed_dockey = model_data.pop("_typed_dockey", None)
+                    if storage_type == "Text":
+                        model_data = _restore_media_info_in_text_dict(model_data)
+                    obj = _JSON_ALLOWLISTED_MODELS[storage_type].model_validate(
+                        model_data
+                    )
+                    if isinstance(obj, Doc):
+                        _restore_docname(obj, model_data)
+                    elif isinstance(obj, Text):
+                        _restore_docname(obj.doc, model_data.get("doc"))
+                    if typed_dockey is not None:
+                        if isinstance(obj, Doc):
+                            obj.dockey = _decode_doc_key(typed_dockey)
+                        elif isinstance(obj, Text):
+                            obj.doc.dockey = _decode_doc_key(typed_dockey)
+                    return obj
+            return payload
+        if not allow_unsafe_pickle:
+            raise UnsafePickleError(
+                "Refusing to deserialize pickled search index data when"
+                " allow_unsafe_pickle=False. Rebuild the index with JSON storage or"
+                " pass allow_unsafe_pickle=True only for trusted indexes."
+            )
         if self == SearchDocumentStorage.PICKLE_COMPRESSED:
             return pickle.loads(zlib.decompress(data))  # type: ignore[arg-type] # noqa: S301  # ty: ignore[invalid-argument-type]
         return pickle.loads(data)  # type: ignore[arg-type] # noqa: S301  # ty: ignore[invalid-argument-type]
@@ -120,7 +468,8 @@ class SearchIndex:
         fields: Sequence[str] | None = None,
         index_name: str = "pqa_index",
         index_directory: str | os.PathLike | None = None,
-        storage: SearchDocumentStorage = SearchDocumentStorage.PICKLE_COMPRESSED,
+        storage: SearchDocumentStorage = SearchDocumentStorage.JSON_DOCS_COMPRESSED,
+        allow_unsafe_pickle: bool = False,
     ):
         if fields is None:
             fields = self.REQUIRED_FIELDS
@@ -143,6 +492,7 @@ class SearchIndex:
         self._index_files: dict[str, str] = {}
         self.changed = False
         self.storage = storage
+        self.allow_unsafe_pickle = allow_unsafe_pickle
 
     @property
     async def index_directory(  # TODO: rename to index_root_directory
@@ -170,7 +520,7 @@ class SearchIndex:
 
     @property
     async def file_index_filename(self) -> anyio.Path:
-        """File containing a zlib-compressed pickle of the index_files."""
+        """File containing a zlib-compressed JSON mapping of the index_files."""
         return (await self.index_directory) / "files.zip"
 
     @property
@@ -240,21 +590,60 @@ class SearchIndex:
 
     @property
     async def index_files(self) -> dict[str, str]:
-        if not self._index_files:
-            file_index_path = await self.file_index_filename
-            if await file_index_path.exists():
-                async with await anyio.open_file(file_index_path, "rb") as f:
-                    content = await f.read()
-                    try:
-                        self._index_files = pickle.loads(  # noqa: S301
-                            zlib.decompress(content)
-                        )
-                    except Exception:
+        if self._index_files:
+            return self._index_files
+        file_index_path = await self.file_index_filename
+        if await file_index_path.exists():
+            async with await anyio.open_file(file_index_path, "rb") as f:
+                content = await f.read()
+                try:
+                    self._index_files = _load_index_files_mapping(
+                        content,
+                        file_index_path,
+                        allow_unsafe_pickle=self.allow_unsafe_pickle,
+                    )
+                except UnsafePickleError:
+                    if self.storage != SearchDocumentStorage.JSON_MODEL_DUMP:
                         logger.exception(
                             f"Failed to load index file {file_index_path}."
                         )
                         raise
+                    logger.warning(
+                        f"Legacy pickled index file {file_index_path} cannot be loaded"
+                        " with allow_unsafe_pickle=False; reconstructing mapping from"
+                        " Tantivy index and JSON documents."
+                    )
+                    self._index_files = await self._rebuild_json_index_files(
+                        file_index_path
+                    )
+                except Exception:
+                    logger.exception(f"Failed to load index file {file_index_path}.")
+                    raise
         return self._index_files
+
+    async def _rebuild_json_index_files(
+        self, file_index_path: anyio.Path
+    ) -> dict[str, str]:
+        rebuilt: dict[str, str] = {}
+        index_meta_dir = await self.index_filename
+        if await (index_meta_dir / "meta.json").exists():
+            searcher = await self.searcher
+            if searcher.num_docs > 0:
+                docs_index_dir = await self.docs_index_directory
+                ext = self.storage.extension()
+                hits = searcher.search(Query.all_query(), limit=searcher.num_docs).hits
+                for _, addr in hits:
+                    doc = searcher.doc(addr)
+                    locs = doc["file_location"]
+                    bodies = doc["body"]
+                    if not locs or not bodies:
+                        continue
+                    fh = self.filehash(bodies[0])
+                    if await (docs_index_dir / f"{fh}.{ext}").exists():
+                        rebuilt[locs[0]] = fh
+        async with await anyio.open_file(file_index_path, "wb") as f:
+            await f.write(zlib.compress(json.dumps(rebuilt).encode("utf-8")))
+        return rebuilt
 
     @staticmethod
     def filehash(body: str) -> str:
@@ -352,9 +741,18 @@ class SearchIndex:
             docs_index_dir = await self.docs_index_directory
             # TODO: since the directory is part of the filehash these
             # are always missing. Unsure of how to get around this.
-            await (docs_index_dir / f"{filehash}.{self.storage.extension()}").unlink(
-                missing_ok=True
-            )
+            for storage_mode in dict.fromkeys(
+                (
+                    self.storage,
+                    SearchDocumentStorage.JSON_DOCS_COMPRESSED,
+                    SearchDocumentStorage.PICKLE_COMPRESSED,
+                    SearchDocumentStorage.PICKLE_UNCOMPRESSED,
+                    SearchDocumentStorage.JSON_MODEL_DUMP,
+                )
+            ):
+                await (
+                    docs_index_dir / f"{filehash}.{storage_mode.extension()}"
+                ).unlink(missing_ok=True)
 
             self.changed = True
 
@@ -375,7 +773,9 @@ class SearchIndex:
             raise
         file_index_path = await self.file_index_filename
         async with await anyio.open_file(file_index_path, "wb") as f:
-            await f.write(zlib.compress(pickle.dumps(await self.index_files)))
+            await f.write(
+                zlib.compress(json.dumps(await self.index_files).encode("utf-8"))
+            )
         self.changed = False
 
     async def get_saved_object(
@@ -384,13 +784,32 @@ class SearchIndex:
         filehash = (await self.index_files).get(file_location)
         if filehash:
             docs_index_dir = await self.docs_index_directory
-            async with await anyio.open_file(
-                docs_index_dir / f"{filehash}.{self.storage.extension()}", "rb"
-            ) as f:
+            doc_storage = self.storage
+            doc_path = docs_index_dir / f"{filehash}.{doc_storage.extension()}"
+            if not await doc_path.exists():
+                for fallback_storage in (
+                    SearchDocumentStorage.JSON_DOCS_COMPRESSED,
+                    SearchDocumentStorage.PICKLE_COMPRESSED,
+                    SearchDocumentStorage.PICKLE_UNCOMPRESSED,
+                    SearchDocumentStorage.JSON_MODEL_DUMP,
+                ):
+                    if fallback_storage == self.storage:
+                        continue
+                    candidate = (
+                        docs_index_dir / f"{filehash}.{fallback_storage.extension()}"
+                    )
+                    if await candidate.exists():
+                        doc_storage = fallback_storage
+                        doc_path = candidate
+                        break
+            async with await anyio.open_file(doc_path, "rb") as f:
                 content = await f.read()
+                obj = doc_storage.read_from_string(
+                    content, allow_unsafe_pickle=self.allow_unsafe_pickle
+                )
                 if keep_filenames:
-                    return self.storage.read_from_string(content), file_location
-                return self.storage.read_from_string(content)
+                    return obj, file_location
+                return obj
         return None
 
     # Remove these characters, SEE: https://regex101.com/r/DoLMoa/3
@@ -621,6 +1040,40 @@ def _make_progress_bar_update(
     return contextlib.nullcontext(), None
 
 
+async def _load_or_reset_index_files(
+    search_index: SearchIndex, *, sync_with_paper_directory: bool
+) -> dict[str, str]:
+    """Load index files, resetting legacy pickled indexes when syncing."""
+    try:
+        return await search_index.index_files
+    except UnsafePickleError:
+        if not sync_with_paper_directory:
+            raise
+    logger.warning(
+        f"Legacy pickled index {search_index.index_name} cannot be loaded with"
+        " allow_unsafe_pickle=False; rebuilding index with JSON storage."
+    )
+    file_index_path = await search_index.file_index_filename
+    await file_index_path.unlink(missing_ok=True)
+    index_meta_directory = await search_index.index_filename
+    _OPENED_INDEX_CACHE.pop(
+        (search_index.index_name, str(await index_meta_directory.absolute())),
+        None,
+    )
+    for directory in (
+        index_meta_directory,
+        await search_index.docs_index_directory,
+    ):
+        async for entry in directory.iterdir():
+            if await entry.is_file():
+                await entry.unlink()
+    search_index._index = None
+    search_index._searcher = None
+    search_index._writer = None
+    search_index._index_files = {}
+    return search_index._index_files
+
+
 async def get_directory_index(
     settings: MaybeSettings = None, build: bool = True
 ) -> SearchIndex:
@@ -670,7 +1123,12 @@ async def get_directory_index(
             f" {search_index.index_name}, may take a few minutes."
         )
 
-    index_unique_file_paths: set[str] = set((await search_index.index_files).keys())
+    index_files = await _load_or_reset_index_files(
+        search_index,
+        sync_with_paper_directory=index_settings.sync_with_paper_directory,
+    )
+
+    index_unique_file_paths: set[str] = set(index_files.keys())
     if extra_index_files := (
         index_unique_file_paths - {str(f) for f in valid_papers_rel_file_paths}
     ):
