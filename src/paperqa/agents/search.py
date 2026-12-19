@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import contextlib
 import csv
 import json
@@ -31,6 +32,7 @@ from rich.progress import (
 from tantivy import (  # pylint: disable=no-name-in-module
     Document,
     Index,
+    Query,
     Schema,
     SchemaBuilder,
     Searcher,
@@ -90,6 +92,44 @@ def _load_index_files_mapping(
     ):
         raise TypeError(f"Invalid index_files mapping in {file_index_path}.")
     return loaded
+
+
+def _encode_media_info(val: Any) -> Any:
+    if isinstance(val, tuple):
+        return {
+            "__pqa_type__": "tuple",
+            "value": [_encode_media_info(item) for item in val],
+        }
+    if isinstance(val, (bytes, bytearray)):
+        return {
+            "__pqa_type__": "bytes",
+            "value": base64.b64encode(bytes(val)).decode("ascii"),
+        }
+    if isinstance(val, list):
+        return [_encode_media_info(item) for item in val]
+    if isinstance(val, dict):
+        return {k: _encode_media_info(v) for k, v in val.items()}
+    if isinstance(val, (str, int, float, bool)) or val is None:
+        return val
+    if isinstance(val, Sequence):
+        return {
+            "__pqa_type__": "tuple",
+            "value": [_encode_media_info(item) for item in val],
+        }
+    return val
+
+
+def _decode_media_info(val: Any) -> Any:
+    if isinstance(val, dict):
+        tag = val.get("__pqa_type__")
+        if tag == "tuple" and "value" in val:
+            return tuple(_decode_media_info(item) for item in val["value"])
+        if tag == "bytes" and "value" in val:
+            return base64.b64decode(val["value"])
+        return {k: _decode_media_info(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_decode_media_info(item) for item in val]
+    return val
 
 
 def _encode_doc_key(key: Any) -> list[str | int | bool]:
@@ -164,21 +204,70 @@ def _serialize_docs_json(docs: Docs) -> bytes:
     ]
     if typed_text_dockeys:
         raw["_typed_text_dockeys"] = typed_text_dockeys
+    for idx, t in enumerate(docs.texts):
+        if isinstance(raw.get("texts"), list) and idx < len(raw["texts"]):
+            _encode_media_in_text_dict(t, raw["texts"][idx])
     if isinstance(docs.texts_index, NumpyVectorStore) and docs.texts_index.texts:
         pos_by_id = {id(t): idx for idx, t in enumerate(docs.texts)}
         raw["_texts_index_texts"] = [
-            (
-                pos_by_id[id(t)]
-                if id(t) in pos_by_id
-                else (
-                    [t.model_dump(mode="json"), _encode_doc_key(t.doc.dockey)]
-                    if isinstance(t, Text) and not isinstance(t.doc.dockey, str)
-                    else t.model_dump(mode="json")
-                )
-            )
+            (pos_by_id[id(t)] if id(t) in pos_by_id else _serialize_detached_ti_text(t))
             for t in docs.texts_index.texts
         ]
     return zlib.compress(json.dumps(raw).encode("utf-8"))
+
+
+def _encode_media_in_text_dict(text_obj: Any, text_raw: Any) -> None:
+    if not isinstance(text_obj, Text) or not text_obj.media:
+        return
+    if not isinstance(text_raw, dict):
+        return
+    raw_media = text_raw.get("media", ())
+    for m_idx, media_obj in enumerate(text_obj.media):
+        if m_idx < len(raw_media) and media_obj.info:
+            raw_media[m_idx]["info"] = _encode_media_info(media_obj.info)
+
+
+def _serialize_detached_ti_text(text_obj: Any) -> Any:
+    t_raw = text_obj.model_dump(mode="json")
+    _encode_media_in_text_dict(text_obj, t_raw)
+    if isinstance(text_obj, Text) and not isinstance(text_obj.doc.dockey, str):
+        return [t_raw, _encode_doc_key(text_obj.doc.dockey)]
+    return t_raw
+
+
+def _serialize_json_model_compressed(data: BaseModel) -> bytes:
+    model_name = type(data).__name__
+    if model_name not in _JSON_ALLOWLISTED_MODELS:
+        return zlib.compress(data.model_dump_json().encode("utf-8"))
+    raw = data.model_dump(mode="json")
+    raw["_pqa_storage_type"] = model_name
+    if isinstance(data, Doc) and not isinstance(data.dockey, str):
+        raw["_typed_dockey"] = _encode_doc_key(data.dockey)
+    elif isinstance(data, Text):
+        if not isinstance(data.doc.dockey, str):
+            raw["_typed_dockey"] = _encode_doc_key(data.doc.dockey)
+        _encode_media_in_text_dict(data, raw)
+    return zlib.compress(json.dumps(raw).encode("utf-8"))
+
+
+def _restore_media_info_in_text_dict(text_raw: Any) -> Any:
+    if isinstance(text_raw, dict) and isinstance(text_raw.get("media"), list):
+        decoded = dict(text_raw)
+        decoded["media"] = [
+            (
+                {**m, "info": _decode_media_info(m["info"])}
+                if isinstance(m, dict) and "info" in m
+                else m
+            )
+            for m in text_raw["media"]
+        ]
+        return decoded
+    return text_raw
+
+
+def _restore_docname(doc: Doc, doc_dict: Any) -> None:
+    if isinstance(doc_dict, dict) and isinstance(doc_dict.get("docname"), str):
+        doc.docname = doc_dict["docname"]
 
 
 def _restore_texts_index(
@@ -191,11 +280,20 @@ def _restore_texts_index(
             if isinstance(ref, int):
                 restored_texts.append(docs.texts[ref])
             elif isinstance(ref, list):
-                txt_obj = Text.model_validate(ref[0])
+                t_raw = _restore_media_info_in_text_dict(ref[0])
+                txt_obj = Text.model_validate(t_raw)
+                _restore_docname(
+                    txt_obj.doc, t_raw.get("doc") if isinstance(t_raw, dict) else None
+                )
                 txt_obj.doc.dockey = _decode_doc_key(ref[1])
                 restored_texts.append(txt_obj)
             else:
-                restored_texts.append(Text.model_validate(ref))
+                t_raw = _restore_media_info_in_text_dict(ref)
+                txt_obj = Text.model_validate(t_raw)
+                _restore_docname(
+                    txt_obj.doc, t_raw.get("doc") if isinstance(t_raw, dict) else None
+                )
+                restored_texts.append(txt_obj)
     elif texts_hashes:
         restored_texts = [t for t in docs.texts if hash(t) in texts_hashes]
     else:
@@ -219,17 +317,30 @@ def _deserialize_docs_json(raw: dict[str, Any]) -> Docs:
     typed_deleted = data.pop("_typed_deleted_dockeys", None)
     typed_text_dockeys = data.pop("_typed_text_dockeys", None)
     ti_texts_refs = data.pop("_texts_index_texts", None)
+    raw_texts = data.get("texts")
+    if isinstance(raw_texts, list):
+        data["texts"] = [_restore_media_info_in_text_dict(t) for t in raw_texts]
+    raw_docs = data.get("docs")
     docs = Docs.model_validate(data)
+    if isinstance(raw_docs, dict):
+        for k, doc_dict in raw_docs.items():
+            if k in docs.docs:
+                _restore_docname(docs.docs[k], doc_dict)
     if isinstance(typed_docs, list):
         restored_docs: dict[Any, Doc | DocDetails] = {}
         for encoded_key, encoded_dockey, doc_cls_name, doc_dict in typed_docs:
             doc_cls = DocDetails if doc_cls_name == "DocDetails" else Doc
             parsed_doc = doc_cls.model_validate(doc_dict)
+            _restore_docname(parsed_doc, doc_dict)
             parsed_doc.dockey = _decode_doc_key(encoded_dockey)
             restored_docs[_decode_doc_key(encoded_key)] = parsed_doc
         docs.docs = restored_docs
     if isinstance(typed_deleted, list):
         docs.deleted_dockeys = {_decode_doc_key(entry) for entry in typed_deleted}
+    if isinstance(raw_texts, list):
+        for idx, t_raw in enumerate(raw_texts):
+            if idx < len(docs.texts) and isinstance(t_raw, dict):
+                _restore_docname(docs.texts[idx].doc, t_raw.get("doc"))
     if isinstance(typed_text_dockeys, list):
         for idx, encoded_dockey in typed_text_dockeys:
             docs.texts[idx].doc.dockey = _decode_doc_key(encoded_dockey)
@@ -271,18 +382,7 @@ class SearchDocumentStorage(StrEnum):
             if isinstance(data, Docs):
                 return _serialize_docs_json(data)
             if isinstance(data, BaseModel):
-                model_name = type(data).__name__
-                if model_name in _JSON_ALLOWLISTED_MODELS:
-                    raw = data.model_dump(mode="json")
-                    raw["_pqa_storage_type"] = model_name
-                    if isinstance(data, Doc) and not isinstance(data.dockey, str):
-                        raw["_typed_dockey"] = _encode_doc_key(data.dockey)
-                    elif isinstance(data, Text) and not isinstance(
-                        data.doc.dockey, str
-                    ):
-                        raw["_typed_dockey"] = _encode_doc_key(data.doc.dockey)
-                    return zlib.compress(json.dumps(raw).encode("utf-8"))
-                return zlib.compress(data.model_dump_json().encode("utf-8"))
+                return _serialize_json_model_compressed(data)
             raise ValueError("JSON_DOCS_COMPRESSED requires a BaseModel object.")
         if self == SearchDocumentStorage.PICKLE_COMPRESSED:
             return zlib.compress(pickle.dumps(data))
@@ -314,9 +414,15 @@ class SearchDocumentStorage(StrEnum):
                     model_data = dict(payload)
                     model_data.pop("_pqa_storage_type", None)
                     typed_dockey = model_data.pop("_typed_dockey", None)
+                    if storage_type == "Text":
+                        model_data = _restore_media_info_in_text_dict(model_data)
                     obj = _JSON_ALLOWLISTED_MODELS[storage_type].model_validate(
                         model_data
                     )
+                    if isinstance(obj, Doc):
+                        _restore_docname(obj, model_data)
+                    elif isinstance(obj, Text):
+                        _restore_docname(obj.doc, model_data.get("doc"))
                     if typed_dockey is not None:
                         if isinstance(obj, Doc):
                             obj.dockey = _decode_doc_key(typed_dockey)
@@ -496,10 +602,48 @@ class SearchIndex:
                         file_index_path,
                         allow_unsafe_pickle=self.allow_unsafe_pickle,
                     )
+                except UnsafePickleError:
+                    if self.storage != SearchDocumentStorage.JSON_MODEL_DUMP:
+                        logger.exception(
+                            f"Failed to load index file {file_index_path}."
+                        )
+                        raise
+                    logger.warning(
+                        f"Legacy pickled index file {file_index_path} cannot be loaded"
+                        " with allow_unsafe_pickle=False; reconstructing mapping from"
+                        " Tantivy index and JSON documents."
+                    )
+                    self._index_files = await self._rebuild_json_index_files(
+                        file_index_path
+                    )
                 except Exception:
                     logger.exception(f"Failed to load index file {file_index_path}.")
                     raise
         return self._index_files
+
+    async def _rebuild_json_index_files(
+        self, file_index_path: anyio.Path
+    ) -> dict[str, str]:
+        rebuilt: dict[str, str] = {}
+        index_meta_dir = await self.index_filename
+        if await (index_meta_dir / "meta.json").exists():
+            searcher = await self.searcher
+            if searcher.num_docs > 0:
+                docs_index_dir = await self.docs_index_directory
+                ext = self.storage.extension()
+                hits = searcher.search(Query.all_query(), limit=searcher.num_docs).hits
+                for _, addr in hits:
+                    doc = searcher.doc(addr)
+                    locs = doc["file_location"]
+                    bodies = doc["body"]
+                    if not locs or not bodies:
+                        continue
+                    fh = self.filehash(bodies[0])
+                    if await (docs_index_dir / f"{fh}.{ext}").exists():
+                        rebuilt[locs[0]] = fh
+        async with await anyio.open_file(file_index_path, "wb") as f:
+            await f.write(zlib.compress(json.dumps(rebuilt).encode("utf-8")))
+        return rebuilt
 
     @staticmethod
     def filehash(body: str) -> str:
@@ -911,8 +1055,13 @@ async def _load_or_reset_index_files(
     )
     file_index_path = await search_index.file_index_filename
     await file_index_path.unlink(missing_ok=True)
+    index_meta_directory = await search_index.index_filename
+    _OPENED_INDEX_CACHE.pop(
+        (search_index.index_name, str(await index_meta_directory.absolute())),
+        None,
+    )
     for directory in (
-        await search_index.index_filename,
+        index_meta_directory,
         await search_index.docs_index_directory,
     ):
         async for entry in directory.iterdir():

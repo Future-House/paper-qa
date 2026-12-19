@@ -57,7 +57,7 @@ from paperqa.agents.tools import (
 from paperqa.docs import Docs
 from paperqa.prompts import CANNOT_ANSWER_PHRASE, CONTEXT_INNER_PROMPT_NOT_DETAILED
 from paperqa.settings import AgentSettings, IndexSettings, Settings
-from paperqa.types import Context, Doc, DocDetails, PQASession, Text
+from paperqa.types import Context, Doc, DocDetails, ParsedMedia, PQASession, Text
 from paperqa.utils import compute_unique_doc_id, get_year, md5sum
 
 
@@ -1347,3 +1347,92 @@ async def test_search_index_json_storage_and_rejects_unsafe_pickle(
     assert await strict_reader.get_saved_object("b.pdf") == empty_ti_docs
     with pytest.raises(ValueError, match="allow_unsafe_pickle=False"):
         await strict_reader.get_saved_object("a.pdf")
+
+    # Unique docnames (even when DocDetails.key != docname) and ParsedMedia tuple/bytes
+    # info survive compressed JSON round-trip cleanly.
+    colliding_doc = DocDetails(
+        dockey="k-collide",
+        docname="Smith2020",
+        key="Smith2020",
+        citation="Smith (2020)",
+    )
+    colliding_doc.docname = "Smith2020a"
+    media_item = ParsedMedia(
+        index=0,
+        data=b"png-bytes",
+        info={
+            "bbox": (1.0, 2.0, 3.0, 4.0),
+            "irect": (0, 0, 10, 10),
+            "info_hashable": "media-1",
+            "raw_meta": b"\x01\x02",
+        },
+    )
+    media_text = Text(
+        text="Chunk with media",
+        name="Smith2020a p1",
+        doc=colliding_doc,
+        media=[media_item],
+    )
+    rich_docs = Docs(docs={"k-collide": colliding_doc}, texts=[media_text])
+    rich_restored = SearchDocumentStorage.JSON_DOCS_COMPRESSED.read_from_string(
+        SearchDocumentStorage.JSON_DOCS_COMPRESSED.write_to_string(rich_docs)
+    )
+    assert isinstance(rich_restored, Docs)
+    assert rich_restored == rich_docs
+    assert rich_restored.docs["k-collide"].docname == "Smith2020a"
+    assert rich_restored.texts[0].doc.docname == "Smith2020a"
+    assert isinstance(rich_restored.texts[0].media[0].info["bbox"], tuple)
+    assert rich_restored.texts[0].media[0].info["raw_meta"] == b"\x01\x02"
+
+    # Legacy pickled files.zip on a JSON_MODEL_DUMP index (like answers) is safely
+    # recovered from Tantivy + JSON docs without invoking pickle.loads().
+    answers_index = SearchIndex(
+        fields=[*SearchIndex.REQUIRED_FIELDS, "question"],
+        index_name="answers_legacy_idx",
+        index_directory=tmp_path,
+        storage=SearchDocumentStorage.JSON_MODEL_DUMP,
+    )
+    await answers_index.add_document(
+        {"file_location": "sess-1", "body": "Answer body", "question": "Q1"},
+        document=CustomRecord(label="ans", score=1.0),
+    )
+    await answers_index.save_index()
+    answers_files_path = await answers_index.file_index_filename
+    await answers_files_path.write_bytes(zlib.compress(pickle.dumps(ExploitPayload())))
+    recovered_answers = SearchIndex(
+        fields=[*SearchIndex.REQUIRED_FIELDS, "question"],
+        index_name="answers_legacy_idx",
+        index_directory=tmp_path,
+        storage=SearchDocumentStorage.JSON_MODEL_DUMP,
+    )
+    assert await recovered_answers.get_saved_object("sess-1") == {
+        "label": "ans",
+        "score": 1.0,
+    }
+    assert not marker.exists()
+
+    # Rebuilding a legacy index clears _OPENED_INDEX_CACHE so stale handles are not reused.
+    cached_legacy = SearchIndex(
+        index_name="cached_rebuild_idx", index_directory=tmp_path
+    )
+    await cached_legacy.add_document(
+        {"file_location": "old.pdf", "body": "Old body", "title": "Old", "year": "2020"}
+    )
+    await cached_legacy.save_index()
+    cached_legacy_path = await cached_legacy.file_index_filename
+    await cached_legacy_path.write_bytes(zlib.compress(pickle.dumps({"old.pdf": "1"})))
+    cached_settings = Settings(
+        agent=AgentSettings(
+            index=IndexSettings(
+                paper_directory=paper_dir,
+                index_directory=tmp_path,
+                name="cached_rebuild_idx",
+            )
+        )
+    )
+    rebuilt_cached = await get_directory_index(settings=cached_settings, build=True)
+    assert await rebuilt_cached.count == 0
+    reopened_cached = SearchIndex(
+        index_name="cached_rebuild_idx", index_directory=tmp_path
+    )
+    assert await reopened_cached.count == 0
