@@ -4,6 +4,7 @@ import importlib
 import itertools
 import json
 import logging
+import os
 import pickle
 import re
 import shutil
@@ -1247,6 +1248,18 @@ async def test_search_index_json_storage_and_rejects_unsafe_pickle(
     )
     assert custom_payload == {"label": "gap", "score": 3.4}
 
+    class DocsLikeModel(BaseModel):
+        docs: dict[str, str]
+        texts: list[str]
+
+    docs_like_payload = SearchDocumentStorage.JSON_DOCS_COMPRESSED.read_from_string(
+        SearchDocumentStorage.JSON_DOCS_COMPRESSED.write_to_string(
+            DocsLikeModel(docs={"a": "b"}, texts=["x"])
+        )
+    )
+    assert type(docs_like_payload) is dict
+    assert docs_like_payload == {"docs": {"a": "b"}, "texts": ["x"]}
+
     # Poisoning files.zip or docs storage with pickle must fail without executing __reduce__
     marker = tmp_path / "pwned.txt"
 
@@ -1436,3 +1449,125 @@ async def test_search_index_json_storage_and_rejects_unsafe_pickle(
         index_name="cached_rebuild_idx", index_directory=tmp_path
     )
     assert await reopened_cached.count == 0
+
+    # Partial pickle migration (JSON files.zip pointing to leftover .zip blob)
+    # still triggers rebuild on default sync.
+    partial_idx = SearchIndex(index_name="partial_mig_idx", index_directory=tmp_path)
+    partial_docs_dir = await partial_idx.docs_index_directory
+    await partial_idx.add_document(
+        {
+            "file_location": "old.pdf",
+            "body": "Legacy body",
+            "title": "Old",
+            "year": "2020",
+        }
+    )
+    await partial_idx.save_index()
+    old_hash = partial_idx.filehash("Legacy body")
+    await (partial_docs_dir / f"{old_hash}.zip").write_bytes(
+        zlib.compress(pickle.dumps(docs))
+    )
+    partial_settings = Settings(
+        agent=AgentSettings(
+            index=IndexSettings(
+                paper_directory=paper_dir,
+                index_directory=tmp_path,
+                name="partial_mig_idx",
+            )
+        )
+    )
+    rebuilt_partial = await get_directory_index(settings=partial_settings, build=True)
+    assert await rebuilt_partial.index_files == {}
+    assert not await (partial_docs_dir / f"{old_hash}.zip").exists()
+
+    # remove_from_index must not delete a blob still referenced by another file_location.
+    shared_idx = SearchIndex(index_name="shared_blob_idx", index_directory=tmp_path)
+    await shared_idx.add_document(
+        {
+            "file_location": "dup1.pdf",
+            "body": text.text,
+            "title": "Dup1",
+            "year": "2025",
+        },
+        document=docs,
+    )
+    await shared_idx.add_document(
+        {
+            "file_location": "dup2.pdf",
+            "body": text.text,
+            "title": "Dup2",
+            "year": "2025",
+        },
+        document=docs,
+    )
+    await shared_idx.save_index()
+    shared_hash = shared_idx.filehash(text.text)
+    shared_blob = (await shared_idx.docs_index_directory) / f"{shared_hash}.json.zlib"
+    await shared_idx.remove_from_index("dup1.pdf")
+    assert await shared_blob.exists()
+    assert await shared_idx.get_saved_object("dup2.pdf") == docs
+    await shared_idx.remove_from_index("dup2.pdf")
+    assert not await shared_blob.exists()
+
+    # Read-only answers recovery must succeed without failing on write permission errors.
+    ro_answers = SearchIndex(
+        fields=[*SearchIndex.REQUIRED_FIELDS, "question"],
+        index_name="answers_ro_idx",
+        index_directory=tmp_path,
+        storage=SearchDocumentStorage.JSON_MODEL_DUMP,
+    )
+    await ro_answers.add_document(
+        {"file_location": "sess-ro", "body": "Read-only ans", "question": "Q-ro"},
+        document=CustomRecord(label="ro", score=2.0),
+    )
+    await ro_answers.save_index()
+    ro_files_zip = await ro_answers.file_index_filename
+    await ro_files_zip.write_bytes(zlib.compress(pickle.dumps({"sess-ro": "deadbeef"})))
+    os.chmod(ro_files_zip, 0o444)
+    try:
+        ro_reader = SearchIndex(
+            fields=[*SearchIndex.REQUIRED_FIELDS, "question"],
+            index_name="answers_ro_idx",
+            index_directory=tmp_path,
+            storage=SearchDocumentStorage.JSON_MODEL_DUMP,
+        )
+        assert await ro_reader.get_saved_object("sess-ro") == {
+            "label": "ro",
+            "score": 2.0,
+        }
+    finally:
+        os.chmod(ro_files_zip, 0o644)
+
+    # Custom indexable objects (e.g. PyMuPDF IRect) in ParsedMedia.info and dict
+    # payloads with extra keys beside __pqa_type__ survive round-trip cleanly.
+    class RectLike:
+        def __init__(self, coords: tuple[int, ...]) -> None:
+            self._coords = coords
+
+        def __len__(self) -> int:
+            return len(self._coords)
+
+        def __getitem__(self, idx: int) -> int:
+            return self._coords[idx]
+
+    extra_media = ParsedMedia(
+        index=0,
+        data=b"png",
+        info={
+            "info_hashable": "rect-case",
+            "user_dict": {"__pqa_type__": "tuple", "value": [1], "extra": 2},
+        },
+    )
+    extra_media.info["irect_obj"] = RectLike((1, 2, 3, 4))  # type: ignore[assignment]
+    rect_text = Text(text="Rect", name="R1", doc=colliding_doc, media=[extra_media])
+    rect_docs = Docs(docs={"k-collide": colliding_doc}, texts=[rect_text])
+    rect_restored = SearchDocumentStorage.JSON_DOCS_COMPRESSED.read_from_string(
+        SearchDocumentStorage.JSON_DOCS_COMPRESSED.write_to_string(rect_docs)
+    )
+    assert isinstance(rect_restored, Docs)
+    assert rect_restored.texts[0].media[0].info["irect_obj"] == (1, 2, 3, 4)
+    assert rect_restored.texts[0].media[0].info["user_dict"] == {
+        "__pqa_type__": "tuple",
+        "value": [1],
+        "extra": 2,
+    }
