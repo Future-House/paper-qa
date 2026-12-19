@@ -1300,7 +1300,12 @@ async def test_search_index_json_storage_and_rejects_unsafe_pickle(
         allow_unsafe_pickle=True,
     )
     await legacy_writer.add_document(
-        {"file_location": "a.pdf", "body": text.text, "title": "Legacy", "year": "2024"},
+        {
+            "file_location": "a.pdf",
+            "body": text.text,
+            "title": "Legacy",
+            "year": "2024",
+        },
         document=docs,
     )
     await legacy_writer.save_index()

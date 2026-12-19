@@ -136,9 +136,7 @@ def _serialize_docs_json(docs: Docs) -> bytes:
     raw = docs.model_dump(mode="json")
     raw["_pqa_storage_type"] = "Docs"
     if any(
-        not isinstance(k, str)
-        or not isinstance(v.dockey, str)
-        or type(v) is Doc
+        not isinstance(k, str) or not isinstance(v.dockey, str) or type(v) is Doc
         for k, v in docs.docs.items()
     ):
         typed_docs = []
@@ -169,12 +167,14 @@ def _serialize_docs_json(docs: Docs) -> bytes:
     if isinstance(docs.texts_index, NumpyVectorStore) and docs.texts_index.texts:
         pos_by_id = {id(t): idx for idx, t in enumerate(docs.texts)}
         raw["_texts_index_texts"] = [
-            pos_by_id[id(t)]
-            if id(t) in pos_by_id
-            else (
-                [t.model_dump(mode="json"), _encode_doc_key(t.doc.dockey)]
-                if isinstance(t, Text) and not isinstance(t.doc.dockey, str)
-                else t.model_dump(mode="json")
+            (
+                pos_by_id[id(t)]
+                if id(t) in pos_by_id
+                else (
+                    [t.model_dump(mode="json"), _encode_doc_key(t.doc.dockey)]
+                    if isinstance(t, Text) and not isinstance(t.doc.dockey, str)
+                    else t.model_dump(mode="json")
+                )
             )
             for t in docs.texts_index.texts
         ]
@@ -206,9 +206,7 @@ def _restore_texts_index(
         texts=list(restored_texts),
     )
     if restored_texts and all(t.embedding is not None for t in restored_texts):
-        texts_index._embeddings_matrix = np.array(
-            [t.embedding for t in restored_texts]
-        )
+        texts_index._embeddings_matrix = np.array([t.embedding for t in restored_texts])
     return texts_index
 
 
