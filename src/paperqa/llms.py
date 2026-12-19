@@ -48,7 +48,7 @@ logger = logging.getLogger(__name__)
 
 
 def cosine_similarity(a, b):
-    norm_product = np.linalg.norm(a, axis=1) * np.linalg.norm(b, axis=1)
+    norm_product = np.outer(np.linalg.norm(a, axis=1), np.linalg.norm(b, axis=1))
     return a @ b.T / norm_product
 
 
