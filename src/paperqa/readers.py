@@ -448,7 +448,7 @@ async def read_doc(  # noqa: PLR0912
         parse_pdf: Optional function to parse PDF files (if you're parsing a PDF).
         parser_kwargs: Keyword arguments to pass to the used parsing function.
     """
-    str_path = str(path)
+    str_path = str(path).lower()
 
     # start with parsing -- users may want to store this separately
     if str_path.endswith(".pdf"):
