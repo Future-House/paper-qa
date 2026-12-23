@@ -78,7 +78,7 @@ async def parse_image(
             raise ImpossibleParsingError(
                 f"Image validation failed for the image at path {path}."
             ) from exc
-    parsed_media = ParsedMedia(index=0, data=image_data, info={"suffix": apath.suffix})
+    parsed_media = ParsedMedia(index=0, data=image_data, info={"suffix": apath.suffix.lower()})
     metadata = ParsedMetadata(
         parsing_libraries=[],
         paperqa_version=pqa_version,

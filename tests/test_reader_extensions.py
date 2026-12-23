@@ -24,3 +24,16 @@ async def test_mixed_case_pdf_extension(tmp_path: Path) -> None:
 
     parser.assert_called_once_with(path)
     assert [chunk.text for chunk in chunks] == ["Page one"]
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("suffix", "mime"), [(".JPG", "image/jpeg"), (".PnG", "image/png")])
+async def test_mixed_case_image_extension(tmp_path: Path, suffix: str, mime: str) -> None:
+    path = tmp_path / f"Photo{suffix}"
+    path.write_bytes(b"image-bytes")
+    doc = Doc(docname="Photo", citation="Photo", dockey="1")
+
+    (chunk,) = await read_doc(path, doc)
+
+    assert chunk.media[0].to_image_url().startswith(f"data:{mime};base64,")
