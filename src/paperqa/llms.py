@@ -173,7 +173,6 @@ class VectorStore(BaseModel, ABC):
 class NumpyVectorStore(VectorStore):  # noqa: PLW1641  # TODO: add __hash__
     texts: list[Embeddable] = Field(default_factory=list)
     _embeddings_matrix: np.ndarray | None = None
-    _texts_filter: np.ndarray | None = None
 
     def __eq__(self, other) -> bool:
         if not isinstance(other, type(self)):
@@ -197,7 +196,6 @@ class NumpyVectorStore(VectorStore):  # noqa: PLW1641  # TODO: add __hash__
         super().clear()
         self.texts = []
         self._embeddings_matrix = None
-        self._texts_filter = None
 
     async def add_texts_and_embeddings(self, texts: Iterable[Embeddable]) -> None:
         await super().add_texts_and_embeddings(texts)
@@ -211,19 +209,28 @@ class NumpyVectorStore(VectorStore):  # noqa: PLW1641  # TODO: add __hash__
         embedding_model: EmbeddingModel,
         partitioning_fn: Callable[[Embeddable], int],
     ) -> tuple[Sequence[Embeddable], list[float]]:
+        if not self.texts or k == 0:
+            return [], []
+
+        # Let invalid partitions fail before requesting an embedding.
+        indexed_texts = self.texts
+        labels = [partitioning_fn(t) for t in indexed_texts]
+        np_query = await self._embed_query(query, embedding_model)
+
+        # While embedding, clear() can replace the list and
+        # add_texts_and_embeddings() can append rows to it.
+        if self.texts is not indexed_texts:
+            labels.clear()
+        labels.extend(partitioning_fn(t) for t in self.texts[len(labels) :])
+        text_partitions = np.array(labels)
+
         scores: list[list[float]] = []
         texts: list[Sequence[Embeddable]] = []
-
-        text_partitions = np.array([partitioning_fn(t) for t in self.texts])
-        # CPU bound so replacing w a gather wouldn't get us anything
-        # plus we need to reset self._texts_filter each iteration
         for partition in np.unique(text_partitions):
-            self._texts_filter = text_partitions == partition
-            _texts, _scores = await self.similarity_search(query, k, embedding_model)
+            rows = np.flatnonzero(text_partitions == partition)
+            _texts, _scores = self._rank_texts(np_query, k, rows)
             texts.append(_texts)
             scores.append(_scores)
-        # reset the filter after running
-        self._texts_filter = None
 
         return (
             [
@@ -241,24 +248,29 @@ class NumpyVectorStore(VectorStore):  # noqa: PLW1641  # TODO: add __hash__
     async def similarity_search(
         self, query: str, k: int, embedding_model: EmbeddingModel
     ) -> tuple[Sequence[Embeddable], list[float]]:
-        k = min(k, len(self.texts))
-        if k == 0:
+        if not self.texts or k == 0:
             return [], []
 
-        # this will only affect models that embedding prompts
+        return self._rank_texts(await self._embed_query(query, embedding_model), k)
+
+    @staticmethod
+    async def _embed_query(query: str, embedding_model: EmbeddingModel) -> np.ndarray:
         embedding_model.set_mode(EmbeddingModes.QUERY)
+        try:
+            return np.array((await embedding_model.embed_documents([query]))[0])
+        finally:
+            embedding_model.set_mode(EmbeddingModes.DOCUMENT)
 
-        np_query = np.array((await embedding_model.embed_documents([query]))[0])
-
-        embedding_model.set_mode(EmbeddingModes.DOCUMENT)
+    def _rank_texts(
+        self, np_query: np.ndarray, k: int, rows: np.ndarray | None = None
+    ) -> tuple[Sequence[Embeddable], list[float]]:
+        if not self.texts:  # The store may have been cleared while embedding.
+            return [], []
 
         embedding_matrix = self._embeddings_matrix
 
-        if self._texts_filter is not None:
-            original_indices = np.where(self._texts_filter)[0]
-            embedding_matrix = embedding_matrix[self._texts_filter]  # type: ignore[index]  # ty: ignore[not-subscriptable]
-        else:
-            original_indices = np.arange(len(self.texts))
+        if rows is not None:
+            embedding_matrix = embedding_matrix[rows]  # type: ignore[index]  # ty: ignore[not-subscriptable]
 
         similarity_scores = cosine_similarity(
             np_query.reshape(1, -1), embedding_matrix
@@ -267,10 +279,11 @@ class NumpyVectorStore(VectorStore):  # noqa: PLW1641  # TODO: add __hash__
         # minus so descending
         # we could use arg-partition here
         # but a lot of algorithms expect a sorted list
-        sorted_indices = np.argsort(-similarity_scores)
+        sorted_indices = np.argsort(-similarity_scores)[:k]
+        text_indices = sorted_indices if rows is None else rows[sorted_indices]
         return (
-            [self.texts[i] for i in original_indices[sorted_indices][:k]],
-            [similarity_scores[i] for i in sorted_indices[:k]],
+            [self.texts[i] for i in text_indices],
+            [similarity_scores[i] for i in sorted_indices],
         )
 
 
