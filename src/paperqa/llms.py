@@ -5,6 +5,7 @@ import threading
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import (
+    AsyncIterator,
     Callable,
     Iterable,
     Sequence,
@@ -450,37 +451,37 @@ class QdrantVectorStore(VectorStore):  # noqa: PLW1641  # TODO: add __hash__
         batch_size: int = 100,
         max_concurrent_requests: int = 5,
     ) -> "Docs":
+        """Load documents page by page using Qdrant's point ID cursor.
+
+        Each page depends on the previous response, so requests are sequential
+        regardless of the retained `max_concurrent_requests` upper bound.
+        """
         from paperqa.docs import Docs  # Avoid circular imports
+
+        if batch_size < 1 or max_concurrent_requests < 1:
+            raise ValueError("batch_size and max_concurrent_requests must be positive")
 
         vectorstore = cls(
             client=client, collection_name=collection_name, vector_name=vector_name
         )
         docs = Docs(texts_index=vectorstore)
 
-        collection_info = await client.get_collection(collection_name)
-        total_points = collection_info.points_count or 0
-
-        semaphore = asyncio.Semaphore(max_concurrent_requests)
-        all_points: list[Record] = []
-
-        async def fetch_batch_with_semaphore(offset: int) -> None:
-            async with semaphore:
-                points = await client.scroll(
+        async def scroll_points() -> AsyncIterator["Record"]:
+            offset = None
+            while True:
+                points, offset = await client.scroll(
                     collection_name=collection_name,
                     limit=batch_size,
                     offset=offset,
                     with_payload=True,
                     with_vectors=True,
                 )
-                all_points.extend(points[0])
+                for point in points:
+                    yield point
+                if offset is None:
+                    break
 
-        tasks = [
-            fetch_batch_with_semaphore(offset)
-            for offset in range(0, total_points, batch_size)
-        ]
-        await asyncio.gather(*tasks)
-
-        for point in all_points:
+        async for point in scroll_points():
             try:
                 if point.payload is None:
                     continue
