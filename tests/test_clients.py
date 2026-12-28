@@ -771,7 +771,10 @@ async def test_retraction_processor_case_insensitive_and_whitespace(
     )
     processor = RetractionDataPostProcessor(csv_path)
     doc = DocDetails(doc_id="doc-1", dockey="key-1", doi="10.1000/abc.123")
-    result = await processor._process(DOIQuery(doi=" 10.1000/ABC.123 "), doc)
+    async with httpx.AsyncClient() as http_client:
+        result = await processor._process(
+            DOIQuery(client=http_client, doi=" 10.1000/ABC.123 "), doc
+        )
     assert result.is_retracted is True
 
 
