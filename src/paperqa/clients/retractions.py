@@ -60,8 +60,8 @@ class RetractionDataPostProcessor(MetadataPostProcessor[DOIQuery]):
             reader = csv.DictReader(csvfile)
             for row in reader:
                 if row[self.columns[2]] == self.retraction_filter:
-                    self.doi_set.add(row[self.columns[0]])
-                    self.doi_set.add(row[self.columns[1]])
+                    self.doi_set.add(row[self.columns[0]].strip().lower())
+                    self.doi_set.add(row[self.columns[1]].strip().lower())
 
     async def load_data(self) -> None:
         if not self._is_csv_cached() or self._has_cache_expired():
@@ -79,7 +79,7 @@ class RetractionDataPostProcessor(MetadataPostProcessor[DOIQuery]):
         return doc_details + DocDetails(
             doc_id=doc_details.doc_id,  # ensure doc_id is preserved
             dockey=doc_details.dockey,  # ensure dockey is preserved
-            is_retracted=query.doi in self.doi_set,
+            is_retracted=query.doi.strip().lower() in self.doi_set,
         )
 
     def query_creator(self, doc_details: DocDetails, **kwargs) -> DOIQuery | None:
