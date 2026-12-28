@@ -21,7 +21,11 @@ from paperqa.clients import (
     DocMetadataClient,
     SemanticScholarProvider,
 )
-from paperqa.clients.client_models import MetadataPostProcessor, MetadataProvider
+from paperqa.clients.client_models import (
+    DOIQuery,
+    MetadataPostProcessor,
+    MetadataProvider,
+)
 from paperqa.clients.exceptions import DOINotFoundError
 from paperqa.clients.journal_quality import (
     DEFAULT_JOURNAL_QUALITY_CSV_PATH,
@@ -753,6 +757,22 @@ async def test_crossref_retraction_status(stub_data_dir: Path) -> None:
             in crossref_details.formatted_citation
         )
         assert crossref_details.is_retracted is True, "Should be retracted"
+
+
+@pytest.mark.asyncio
+async def test_retraction_processor_case_insensitive_and_whitespace(
+    tmp_path: Path,
+) -> None:
+    csv_path = tmp_path / "retractions.csv"
+    csv_path.write_text(
+        "RetractionDOI,OriginalPaperDOI,RetractionNature\n"
+        " 10.1000/RetractNotice , 10.1000/AbC.123 ,Retraction\n",
+        encoding="utf-8",
+    )
+    processor = RetractionDataPostProcessor(csv_path)
+    doc = DocDetails(doc_id="doc-1", dockey="key-1", doi="10.1000/abc.123")
+    result = await processor._process(DOIQuery(doi=" 10.1000/ABC.123 "), doc)
+    assert result.is_retracted is True
 
 
 @pytest.mark.parametrize(
