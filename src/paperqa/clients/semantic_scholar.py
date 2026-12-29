@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import operator
 import os
 from collections.abc import Collection
 from datetime import datetime
@@ -261,9 +262,11 @@ async def s2_title_search(
     # In case we matched >1, sort by similarity of title
     try:
         title_similarity, result = max(
-            # need to check if nested under a 'data' key or not (depends on filtering)
-            (strings_similarity(entry["title"], title), entry)
-            for entry in data.get("data", data)
+            (
+                (strings_similarity(entry["title"], title), entry)
+                for entry in data.get("data", data)
+            ),
+            key=operator.itemgetter(0),
         )
     except ValueError as exc:
         # ValueError: S2 may return {"data": []} causing max() on an empty iterable to
@@ -291,7 +294,7 @@ async def s2_title_search(
             f"Semantic scholar results did not match for {title!r} - title disagreement and no authors provided."
         )
 
-    return await parse_s2_to_doc_details(data, client)
+    return await parse_s2_to_doc_details(result, client)
 
 
 @retry(
