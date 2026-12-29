@@ -13,6 +13,7 @@ from unittest.mock import patch
 import httpx_aiohttp
 import litellm.llms.custom_httpx.aiohttp_transport
 import pytest
+import vcr.filters
 import vcr.stubs.aiohttp_stubs
 from dotenv import load_dotenv
 from lmi.utils import (
@@ -121,6 +122,33 @@ def _patch_litellm_logging_worker_for_race_condition() -> Iterator[None]:
         yield
 
 
+def _redact_serpapi_response(response: dict[str, Any]) -> dict[str, Any]:
+    if not (key := os.environ.get("SERPAPI_API_KEY")):
+        return response
+
+    def redact(value: str | bytes) -> str | bytes:
+        if isinstance(value, bytes):
+            encoded = key.encode()
+            return value.replace(encoded, b"*" * len(encoded))
+        return value.replace(key, "*" * len(key))
+
+    headers = response["headers"]
+    decoded = (
+        vcr.filters.decode_response(response)
+        if any(name.lower() == "content-encoding" for name in headers)
+        else response
+    )
+    body = decoded["body"]["string"]
+    if (redacted := redact(body)) != body:
+        decoded["body"]["string"] = redacted
+        response = decoded
+    response["headers"] = {
+        name: [redact(value) for value in values]
+        for name, values in response["headers"].items()
+    }
+    return response
+
+
 @pytest.fixture(scope="session", name="vcr_config")
 def fixture_vcr_config(pytestconfig: pytest.Config) -> dict[str, Any]:
     return {
@@ -131,6 +159,8 @@ def fixture_vcr_config(pytestconfig: pytest.Config) -> dict[str, Any]:
             ANTHROPIC_API_KEY_HEADER,
             "cookie",
         ],
+        "filter_query_parameters": ["api_key"],
+        "before_record_response": _redact_serpapi_response,
         "ignore_hosts": ["huggingface.co"],
         "record_mode": (
             "none"

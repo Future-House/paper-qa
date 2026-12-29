@@ -14,6 +14,7 @@ from paperqa.types import Doc, DocDetails
 
 from .client_models import MetadataPostProcessor, MetadataProvider
 from .crossref import CrossrefProvider
+from .google_scholar import GoogleScholarProvider as GoogleScholarProvider
 from .journal_quality import JournalQualityPostProcessor
 from .openalex import OpenAlexProvider
 from .retractions import RetractionDataPostProcessor
