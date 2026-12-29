@@ -403,6 +403,84 @@ async def test_s2_title_search_edge_cases(
                 await s2_title_search("some title", client=http_client)
 
 
+@pytest.mark.asyncio
+async def test_s2_title_search_returns_best_match() -> None:
+    """Confirm s2_title_search parses the highest-similarity entry, not data[0]."""
+    query_title = "Augmenting large language models with chemistry tools"
+    wrong_entry = {
+        "title": "Chemistry tools",
+        "externalIds": {"DOI": "10.1000/wrong-paper"},
+        "authors": [{"name": "Wrong Author"}],
+        "year": 2020,
+        "citationStyles": {
+            "bibtex": (
+                "@article{wrong2020, title={Chemistry tools},"
+                " author={Wrong Author}, year={2020}}"
+            )
+        },
+    }
+    best_entry = {
+        "title": query_title,
+        "externalIds": {"DOI": "10.1000/best-match"},
+        "authors": [{"name": "Andres M. Bran"}],
+        "year": 2024,
+        "citationStyles": {
+            "bibtex": (
+                "@article{bran2024, title={Augmenting large language models"
+                " with chemistry tools}, author={Andres M. Bran}, year={2024}}"
+            )
+        },
+    }
+    async with httpx_aiohttp.HttpxAiohttpClient() as http_client:
+        with patch(
+            "paperqa.clients.semantic_scholar._s2_get_with_retrying",
+            return_value={"data": [wrong_entry, best_entry]},
+        ):
+            details = await s2_title_search(query_title, client=http_client)
+
+    assert details.doi == "10.1000/best-match"
+    assert details.title == query_title
+    assert details.authors == ["Andres M. Bran"]
+
+
+@pytest.mark.asyncio
+async def test_s2_title_search_tied_similarity() -> None:
+    """Confirm tied title_similarity values do not crash by comparing dicts."""
+    query_title = "Augmenting large language models with chemistry tools"
+    first_entry = {
+        "title": query_title,
+        "externalIds": {"DOI": "10.1000/first-tie"},
+        "authors": [{"name": "First Author"}],
+        "year": 2024,
+        "citationStyles": {
+            "bibtex": (
+                "@article{first2024, title={Augmenting large language models"
+                " with chemistry tools}, author={First Author}, year={2024}}"
+            )
+        },
+    }
+    second_entry = {
+        "title": query_title,
+        "externalIds": {"DOI": "10.1000/second-tie"},
+        "authors": [{"name": "Second Author"}],
+        "year": 2024,
+        "citationStyles": {
+            "bibtex": (
+                "@article{second2024, title={Augmenting large language models"
+                " with chemistry tools}, author={Second Author}, year={2024}}"
+            )
+        },
+    }
+    async with httpx_aiohttp.HttpxAiohttpClient() as http_client:
+        with patch(
+            "paperqa.clients.semantic_scholar._s2_get_with_retrying",
+            return_value={"data": [first_entry, second_entry]},
+        ):
+            details = await s2_title_search(query_title, client=http_client)
+
+    assert details.doi == "10.1000/first-tie"
+
+
 @pytest.mark.vcr
 @pytest.mark.asyncio
 async def test_s2_title_search_empty_data() -> None:
