@@ -82,6 +82,20 @@ async def test_title_match_and_metadata() -> None:
     assert details.source_quality is None
     assert details.other["client_source"] == ["google_scholar"]
 
+    async with _scholar_client({"organic_results": [paper]}) as client:
+        metadata = DocMetadataClient(
+            client, metadata_clients=[GoogleScholarProvider(num=2)]
+        )
+        minimal = await metadata.query(title=TITLE, fields=["title", "doi"])
+    assert minimal is not None
+    assert minimal.title == paper["title"]
+    assert minimal.authors is None
+    assert minimal.year is None
+    assert minimal.publication_date is None
+    assert minimal.citation_count is None
+    assert minimal.url is None
+    assert minimal.pdf_url is None
+
 
 @pytest.mark.parametrize("has_structured_authors", [False, True])
 async def test_title_and_author_match(has_structured_authors: bool) -> None:
@@ -138,9 +152,10 @@ async def test_missing_key_skips_in_multi_provider_query(
 
 async def test_doi_query_is_skipped() -> None:
     async with _scholar_client({}) as client:
-        details = await GoogleScholarProvider(num=2).query(
-            {"client": client, "doi": "10.1234/crystals"}
-        )
+        details = await GoogleScholarProvider(num=2).query({
+            "client": client,
+            "doi": "10.1234/crystals",
+        })
     assert details is None
 
 
@@ -170,33 +185,33 @@ async def test_empty_results(
 async def test_200_search_error_is_logged_safely(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    async with _scholar_client(
-        {"search_metadata": {"status": "Error"}, "error": f"Invalid key {SENTINEL_KEY}"}
-    ) as client:
+    async with _scholar_client({
+        "search_metadata": {"status": "Error"},
+        "error": f"Invalid key {SENTINEL_KEY}",
+    }) as client:
         with caplog.at_level(logging.DEBUG):
-            details = await GoogleScholarProvider(num=2).query(
-                {"client": client, "title": TITLE}
-            )
+            details = await GoogleScholarProvider(num=2).query({
+                "client": client,
+                "title": TITLE,
+            })
     assert details is None
     assert (
         google_scholar.__name__,
         logging.WARNING,
         "Google Scholar search failed.",
-    ) in (caplog.record_tuples)
+    ) in caplog.record_tuples
     assert SENTINEL_KEY not in caplog.text
 
 
 async def test_corrected_spelling_results_are_used() -> None:
-    async with _scholar_client(
-        {
-            "search_metadata": {"status": "Success"},
-            "search_information": {
-                "organic_results_state": "Empty showing fixed spelling results"
-            },
-            "error": "Google Scholar hasn't returned any results for this query.",
-            "organic_results": [{"title": TITLE}],
-        }
-    ) as client:
+    async with _scholar_client({
+        "search_metadata": {"status": "Success"},
+        "search_information": {
+            "organic_results_state": "Empty showing fixed spelling results"
+        },
+        "error": "Google Scholar hasn't returned any results for this query.",
+        "organic_results": [{"title": TITLE}],
+    }) as client:
         details = await GoogleScholarProvider(num=2).query(
             {"client": client, "title": TITLE}
         )
@@ -237,21 +252,24 @@ async def test_recorded_request_and_response_do_not_leak_key(
             caplog.at_level(logging.DEBUG),
         ):
             async with httpx.AsyncClient(trust_env=False) as client:
-                details = await GoogleScholarProvider(num=2).query(
-                    {"client": client, "title": TITLE}
-                )
+                details = await GoogleScholarProvider(num=2).query({
+                    "client": client,
+                    "title": TITLE,
+                })
     assert details is None
     cassette = path.read_text()
     assert "Invalid key:" in cassette
     assert SENTINEL_KEY not in cassette
     assert SENTINEL_KEY not in caplog.text
+    assert "\\x1f\\x8b" not in caplog.text
 
     config["record_mode"] = "none"
     with vcr.VCR().use_cassette(str(path), **config), caplog.at_level(logging.DEBUG):
         async with httpx.AsyncClient(trust_env=False) as client:
-            missing = await GoogleScholarProvider(num=2).query(
-                {"client": client, "title": "An unrecorded title"}
-            )
+            missing = await GoogleScholarProvider(num=2).query({
+                "client": client,
+                "title": "An unrecorded title",
+            })
     assert missing is None
     assert "credential details omitted" in caplog.text
     assert SENTINEL_KEY not in caplog.text
@@ -262,9 +280,10 @@ async def test_http_401_does_not_leak_key(caplog: pytest.LogCaptureFixture) -> N
         {"error": f"Invalid API key: {SENTINEL_KEY}"}, 401
     ) as client:
         with caplog.at_level(logging.DEBUG, logger="httpx"):
-            details = await GoogleScholarProvider(num=2).query(
-                {"client": client, "title": TITLE}
-            )
+            details = await GoogleScholarProvider(num=2).query({
+                "client": client,
+                "title": TITLE,
+            })
     assert details is None
     assert "HTTP 401" in caplog.text
     assert "api_key=[redacted]" in caplog.text

@@ -19,7 +19,7 @@ from paperqa.utils import strings_similarity
 from .client_models import DOIOrTitleBasedProvider, DOIQuery, TitleAuthorQuery
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Collection, Iterator
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +34,8 @@ _LOG_SECRETS: ContextVar[tuple[str, ...]] = ContextVar(
 def _redact_log_record(record: logging.LogRecord) -> bool:
     if not (secrets := _LOG_SECRETS.get()):
         return True
+    if record.name == "vcr.cassette":
+        return False
 
     def redact(message: str) -> str:
         for secret in secrets:
@@ -130,33 +132,50 @@ def _matching_authors(
     return authors or summary_authors
 
 
-def _parse_result(result: dict[str, Any], authors: list[str]) -> DocDetails:
+def _parse_result(
+    result: dict[str, Any],
+    authors: list[str],
+    fields: Collection[str] | None = None,
+) -> DocDetails:
+    selected = set(fields) if fields is not None else None
+
+    def wants(*names: str) -> bool:
+        return selected is None or bool(selected.intersection(names))
+
     summary = (result.get("publication_info") or {}).get("summary") or ""
     publication = summary.partition(" - ")[2].partition(" - ")[0]
     years = _YEAR_PATTERN.findall(publication)
     year = int(years[-1]) if years else None
     cited_by = (result.get("inline_links") or {}).get("cited_by") or {}
+    citation_deps = ("citation", "bibtex")
+    key_deps = ("citation", "bibtex", "key", "dockey", "docname")
     return DocDetails(
-        title=result["title"],
-        authors=authors or None,
-        year=year,
-        publication_date=datetime(year, 1, 1, tzinfo=UTC) if year is not None else None,
-        citation_count=cited_by.get("total"),
-        url=result.get("link"),
-        pdf_url=next(
-            (
-                resource["link"]
-                for resource in result.get("resources") or []
-                if resource.get("file_format", "").upper() == "PDF"
-                and resource.get("link")
-            ),
-            None,
+        title=result["title"] if wants("title", *citation_deps) else None,
+        authors=(authors or None) if wants("authors", *key_deps) else None,
+        year=year if wants("year", "publication_date", *key_deps) else None,
+        publication_date=(
+            datetime(year, 1, 1, tzinfo=UTC)
+            if year is not None and wants("publication_date", *citation_deps)
+            else None
         ),
-        other=BibTeXSource.SELF_GENERATED.update_other(
-            {
-                "client_source": ["google_scholar"],
-            }
+        citation_count=cited_by.get("total") if wants("citation_count") else None,
+        url=result.get("link") if wants("url", *citation_deps) else None,
+        pdf_url=(
+            next(
+                (
+                    resource["link"]
+                    for resource in result.get("resources") or []
+                    if resource.get("file_format", "").upper() == "PDF"
+                    and resource.get("link")
+                ),
+                None,
+            )
+            if wants("pdf_url")
+            else None
         ),
+        other=BibTeXSource.SELF_GENERATED.update_other({
+            "client_source": ["google_scholar"],
+        }),
     )
 
 
@@ -244,4 +263,4 @@ class GoogleScholarProvider(DOIOrTitleBasedProvider):
             best_similarity = similarity
             if similarity == 1.0:
                 break
-        return _parse_result(*best) if best else None
+        return _parse_result(*best, fields=query.fields) if best else None
