@@ -31,10 +31,13 @@ SEARCHAPI_API_REQUEST_TIMEOUT = float(
 
 # Matches 'Y LeCun, Y Bengio, G Hinton - nature, 2015 - nature.com'
 PUBLICATION_PATTERN = re.compile(r".*? - (?:(?P<venue>.*), )?(?P<year>\d{4})(?: - .*)?")
-# Matches what publishers put after a DOI in a link, such as '/full' or 'v1.full.pdf'
-DOI_LINK_ENDING = (
-    r"(?:v\d+)?(?:[/.](?:abstract|full|html|meta|pdf|short))*/?(?:[?#&]|$)"
+# Matches what publishers put after a DOI in a link, such as '/full' or '.full.pdf'
+DOI_LINK_ENDING = r"(?:[/.](?:abstract|full|html|meta|pdf|short))*/?(?:[?#&]|$)"
+# These sites also add a version, such as 'v1'. Elsewhere it can be part of another DOI
+VERSIONED_LINK = re.compile(
+    r"https?://(?:[\w-]+\.)*(?:bio|med)rxiv\.org/", re.IGNORECASE
 )
+NAME_SUFFIXES = {"jr", "sr", "ii", "iii", "iv"}
 
 
 def _words(text: str) -> list[str]:
@@ -43,6 +46,26 @@ def _words(text: str) -> list[str]:
     return re.findall(
         r"\w+", "".join(c for c in decomposed if not unicodedata.combining(c))
     )
+
+
+def _surname(name: str) -> str | None:
+    """Get the last word of the last name, from any of the usual ways to write a name.
+
+    For example 'Yann LeCun', 'LeCun, Yann', 'Y LeCun' and 'LeCun YA' all give 'lecun'.
+    """
+    words = re.findall(r"\w+", unicodedata.normalize("NFC", name.partition(",")[0]))
+    while len(words) > 1 and (
+        len(words[-1]) == 1
+        or words[-1].casefold() in NAME_SUFFIXES
+        # In a name that is all in capitals, this can be a short last name such as LI
+        or (
+            re.fullmatch(r"\w\w", words[-1])
+            and words[-1].isupper()
+            and not name.isupper()
+        )
+    ):
+        words.pop()
+    return _words(words[-1])[-1] if words and _words(words[-1]) else None
 
 
 def _is_cut(text: str) -> bool:
@@ -83,7 +106,7 @@ class ScholarResult(BaseModel):
     @property
     def surnames(self) -> list[str]:
         """Last names only, because Google Scholar writes Aidan N. Gomez as AN Gomez."""
-        return [words[-1] for a in self.authors if (words := _words(a.name))]
+        return [surname for a in self.authors if (surname := _surname(a.name))]
 
     @property
     def all_authors(self) -> list[str]:
@@ -97,10 +120,16 @@ class ScholarResult(BaseModel):
         return [] if any(map(_is_cut, names)) else names
 
     def links_to_doi(self, doi: str) -> bool:
-        """Check for this exact DOI, because one DOI can be the start of another."""
-        pattern = re.compile(re.escape(doi) + DOI_LINK_ENDING, re.IGNORECASE)
+        """Check for this exact DOI, because one DOI can be a part of another."""
         return any(
-            pattern.search(unquote(link))
+            re.search(
+                r"(?<![\d.])"
+                + re.escape(doi)
+                + (r"(?:v\d+)?" if VERSIONED_LINK.match(link) else "")
+                + DOI_LINK_ENDING,
+                unquote(link),
+                re.IGNORECASE,
+            )
             for link in (self.link, self.resource_link)
             if link
         )
@@ -143,17 +172,17 @@ def pick_result(
     As in the Semantic Scholar provider, a title without authors has to match in full.
     """
     title = " ".join(_words(query.title))
-    author_words = {word for author in query.authors for word in _words(author)}
+    surnames = {surname for a in query.authors if (surname := _surname(a))}
 
     def score(result: ScholarResult) -> tuple[float, int]:
         return (
             strings_similarity(" ".join(_words(result.title)), title),
-            len(author_words.intersection(result.surnames)),
+            len(surnames.intersection(result.surnames)),
         )
 
     def is_match(result: ScholarResult) -> bool:
         similarity, shared_authors = score(result)
-        if not author_words:
+        if not surnames:
             return similarity >= 1
         return similarity >= query.title_similarity_threshold and shared_authors > 0
 

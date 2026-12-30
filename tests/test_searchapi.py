@@ -217,6 +217,11 @@ GOODFELLOW = make_result(
             id="other-authors",
         ),
         pytest.param(
+            [make_result(summary="J Thomas, B Lee - 2020 - example.com")],
+            {"title": TITLE, "authors": ["Thomas Smith", "Jones, Lee"]},
+            id="first-name-is-another-last-name",
+        ),
+        pytest.param(
             [make_result(f"{TITLE} Today")], {"title": TITLE}, id="close-title-only"
         ),
         pytest.param([LECUN, GOODFELLOW], {"title": "Deep Learning"}, id="same-title"),
@@ -224,6 +229,16 @@ GOODFELLOW = make_result(
             [make_result(link="https://example.com/10.1145/3544548.3581225")],
             {"doi": "10.1145/3544548"},
             id="longer-doi",
+        ),
+        pytest.param(
+            [make_result(link="https://doi.org/110.1145/3544548")],
+            {"doi": "10.1145/3544548"},
+            id="doi-with-more-in-front",
+        ),
+        pytest.param(
+            [make_result(link="https://doi.org/10.1145/3544548v2")],
+            {"doi": "10.1145/3544548"},
+            id="version-outside-biorxiv",
         ),
         pytest.param([make_result()], {"doi": "10.1145/3544548"}, id="no-doi-in-link"),
     ],
@@ -236,6 +251,26 @@ async def test_unclear_matches_are_rejected(
 ) -> None:
     assert await query_scholar(make_payload(*results), **query) is None
     assert "Metadata not found" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("author", "publication"),
+    [
+        ("Yann LeCun", "Y LeCun"),
+        ("LeCun, Yann", "Y LeCun"),
+        ("LeCun Y.", "Y LeCun"),
+        ("LeCun YA", "YA LeCun"),
+        ("Jan van der Berg", "J Van der Berg"),
+        ("van der Berg, Jan", "J Van der Berg"),
+        ("Robert Downey Jr.", "R Downey"),
+        ("WEI LI", "W Li"),
+        ("Jürgen Müller", "J Muller"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_ways_to_write_a_name(author: str, publication: str) -> None:
+    result = make_result(summary=f"{publication} - 2020 - example.com")
+    assert await query_scholar(make_payload(result), title=TITLE, authors=[author])
 
 
 @pytest.mark.asyncio
@@ -266,6 +301,10 @@ async def test_versions_of_the_same_paper_are_not_unclear() -> None:
         (
             "10.1101/2020.01.01.900001",
             "https://www.biorxiv.org/content/10.1101/2020.01.01.900001v2.full.pdf",
+        ),
+        (
+            "10.1101/2020.01.01.900001",
+            "https://www.medrxiv.org/content/10.1101/2020.01.01.900001v1",
         ),
         (
             "10.1371/journal.pone.0000001",
