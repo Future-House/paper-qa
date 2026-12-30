@@ -28,6 +28,7 @@ DEFAULT_CLIENTS: Collection[type[MetadataPostProcessor | MetadataProvider]] = (
     SemanticScholarProvider,
     JournalQualityPostProcessor,
 )
+# SearchApiScholarProvider in searchapi.py is left out because it requires an API key
 ALL_CLIENTS: Collection[type[MetadataPostProcessor | MetadataProvider]] = (
     *DEFAULT_CLIENTS,
     OpenAlexProvider,

@@ -974,6 +974,31 @@ details = await client.query(
 
 will return much faster than the first query and we'll be certain the authors match.
 
+For papers that these sources don't cover,
+you can add Google Scholar results through [SearchApi](https://www.searchapi.io/docs/google-scholar).
+This provider isn't in `ALL_CLIENTS` because it requires an API key, exported as `SEARCHAPI_API_KEY`.
+In a nested list, it's only queried if the clients before it leave one of your `fields` empty:
+
+```python
+from paperqa.clients import DEFAULT_CLIENTS, DocMetadataClient
+from paperqa.clients.searchapi import SearchApiScholarProvider
+
+client = DocMetadataClient(
+    metadata_clients=[DEFAULT_CLIENTS, [SearchApiScholarProvider]]
+)
+details = await client.query(
+    title="Augmenting large language models with chemistry tools",
+    authors=["Andres M. Bran", "Sam Cox"],
+    fields=["title", "year", "citation_count"],
+)
+```
+
+Each query is one SearchApi search.
+Google Scholar has no DOI field and shortens long author lists and venue names,
+so those can stay empty.
+Without `authors`, the title has to match in full.
+You can also pass the same list as `clients`, along with `fields`, to `Docs.aadd`.
+
 ## Settings Cheatsheet
 
 | Setting                                      | Default                                | Description                                                                                                                   |
