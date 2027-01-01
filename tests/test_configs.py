@@ -1,4 +1,5 @@
 import importlib.resources
+import json
 import os
 import pathlib
 import re
@@ -9,7 +10,11 @@ from pydantic import BaseModel, ValidationError
 from pytest_subtests import SubTests
 
 import paperqa.configs
-from paperqa.prompts import citation_prompt
+from paperqa.prompts import (
+    citation_prompt,
+    summary_json_multimodal_system_prompt,
+    summary_json_system_prompt,
+)
 from paperqa.settings import (
     AgentSettings,
     IndexSettings,
@@ -24,6 +29,25 @@ from paperqa.utils import get_year
 from tests.conftest import TESTS_DIR
 
 pytestmark = pytest.mark.offline
+
+
+@pytest.mark.parametrize(
+    ("template", "multimodal"),
+    [
+        (summary_json_system_prompt, False),
+        (summary_json_multimodal_system_prompt, True),
+    ],
+)
+def test_summary_json_example(template: str, multimodal: bool) -> None:
+    prompt = template.format(summary_length="50 words")
+    example = json.loads(prompt[prompt.index("{") : prompt.rindex("}") + 1])
+    assert isinstance(example["summary"], str)
+    assert type(example["relevance_score"]) is int
+    assert 0 <= example["relevance_score"] <= 10
+    if multimodal:
+        assert isinstance(example["used_images"], bool)
+    else:
+        assert "used_images" not in example
 
 
 def test_prompt_settings_validation() -> None:
